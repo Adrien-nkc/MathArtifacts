@@ -1,0 +1,2420 @@
+import "mathlive";
+import { MathfieldElement } from "mathlive";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+import { MathTex } from "../components/MathTex";
+import {
+  ChatCustomLayout,
+  type ChatMessageData,
+} from "../components/ChatCustomLayout";
+import { PixelCat } from "../components/PixelCat";
+import { createPortal } from "react-dom";
+import {
+  applyFusion,
+  bracketFactor,
+  checkSolvedSide,
+  cloneState,
+  distributeDivisor,
+  expandBracket,
+  findFusionCandidate,
+  guardSolutionPreserved,
+  isNegOneF,
+  isOneF,
+  LEVELS,
+  locateTerm,
+  manualFusionCheck,
+  moveBracketOnlyAcrossEquals,
+  moveDivisorAcrossEquals,
+  moveMultiplierAcrossEquals,
+  moveTermAcrossEquals,
+  negateEquationSides,
+  parseLatexEquation,
+  swapEquationSides,
+  tapToFactoriseOrCombine,
+  type EquationState,
+  type Frac,
+  type FusionCandidate,
+  type MoveOutcome,
+  type Side,
+  type SideName,
+  type Term,
+  type TermLocation,
+} from "./equationEngine";
+import {
+  initialGameStats,
+  nextFusionMultiplier,
+  statsAfterFusion,
+  statsAfterMove,
+  statsAfterMoveWithoutFusion,
+  statsAfterUndo,
+  statsReset,
+  type GameStats,
+} from "./gameStats";
+
+type DragKind = "term" | "multiplier" | "divisor" | "bracket-only" | "numterm";
+
+interface DragPayload {
+  kind: DragKind;
+  fromSide: SideName;
+  termId?: string;
+  bracketId?: string;
+  fractionId?: string;
+  factorId?: string;
+  tex: string;
+  tileColor: string;
+}
+
+interface FusionHover {
+  targetId: string;
+  candidate: FusionCandidate | null;
+  reason: string | null;
+}
+
+interface ActiveDrag {
+  payload: DragPayload;
+  ghostHtml: string;
+  sourceEl: HTMLElement | null;
+  startX: number;
+  startY: number;
+  x: number;
+  y: number;
+  isDragging: boolean;
+  equalsX: number | null;
+  bracketRect: DOMRect | null;
+  fusionHover: FusionHover | null;
+}
+
+function collectTermIds(terms: Term[], out: Set<string>) {
+  for (const t of terms) {
+    out.add(t.id);
+    if (t.kind === "bracket") collectTermIds(t.inner, out);
+    if (t.kind === "fraction") {
+      collectTermIds(t.num, out);
+      collectTermIds(t.den, out);
+    }
+  }
+}
+
+function collectEquationIds(eq: EquationState): Set<string> {
+  const ids = new Set<string>();
+  collectTermIds(eq.left.terms, ids);
+  collectTermIds(eq.right.terms, ids);
+  return ids;
+}
+
+function pointInRect(x: number, y: number, r: DOMRect | null): boolean {
+  if (!r) return false;
+  return x >= r.left && x <= r.right && y >= r.top && y <= r.bottom;
+}
+
+/** Where the dragged piece lives for fusion purposes, or null if it can't fuse. */
+function payloadTermRef(
+  eq: EquationState,
+  payload: DragPayload,
+): TermLocation | null {
+  if (payload.kind === "term" && payload.termId) {
+    const loc = locateTerm(eq, payload.termId);
+    return loc && loc.role === "top" ? loc : null;
+  }
+  if (payload.kind === "multiplier" && payload.factorId) {
+    return {
+      side: payload.fromSide,
+      role: "factor",
+      termId: payload.factorId,
+      bracketId: payload.bracketId,
+    };
+  }
+  if (payload.kind === "multiplier" && payload.termId && !payload.factorId && !payload.bracketId) {
+    // Coefficient pill of a lone x term: draggable onto its x to fuse into a fraction.
+    return { side: payload.fromSide, role: "coeff", termId: payload.termId };
+  }
+  if (payload.kind === "divisor" && payload.fractionId) {
+    const fr = eq[payload.fromSide].terms.find(
+      (t) => t.id === payload.fractionId && t.kind === "fraction",
+    );
+    if (fr && fr.kind === "fraction" && fr.den.length === 1) {
+      return {
+        side: payload.fromSide,
+        role: "den",
+        termId: fr.den[0].id,
+        fractionId: fr.id,
+      };
+    }
+    return null;
+  }
+  if (payload.kind === "numterm" && payload.termId && payload.fractionId) {
+    return {
+      side: payload.fromSide,
+      role: "num",
+      termId: payload.termId,
+      fractionId: payload.fractionId,
+    };
+  }
+  return null;
+}
+
+/** True when termId is a lone x term with a non-integer coefficient (has a coeff pill). */
+function isLoneFractionalX(
+  eq: EquationState,
+  side: SideName,
+  termId: string,
+): boolean {
+  const terms = eq[side].terms;
+  return (
+    terms.length === 1 &&
+    terms[0].id === termId &&
+    terms[0].kind === "x" &&
+    terms[0].coeff.d !== 1
+  );
+}
+
+/** Hit-tests the element under the pointer and validates it as a fusion partner. */
+function computeFusionHover(
+  eq: EquationState,
+  payload: DragPayload,
+  x: number,
+  y: number,
+): FusionHover | null {
+  const dragged = payloadTermRef(eq, payload);
+  if (!dragged) return null;
+  const el = document.elementFromPoint(x, y);
+  const targetId = el?.closest("[data-fid]")?.getAttribute("data-fid");
+  if (!targetId) return null;
+  if (targetId === dragged.termId && dragged.role !== "coeff") {
+    // A lone fractional-coeff x dropped on its own tile group (its coeff
+    // pill) is the reverse coeffx fusion; anything else self-dropping is not.
+    if (
+      !(
+        dragged.role === "top" &&
+        isLoneFractionalX(eq, dragged.side, dragged.termId)
+      )
+    ) {
+      return null;
+    }
+  }
+  const target = locateTerm(eq, targetId);
+  if (!target) return null;
+  const check = manualFusionCheck(eq, dragged, target);
+  return {
+    targetId,
+    candidate: check.ok ? check.candidate : null,
+    reason: check.ok ? null : check.reason,
+  };
+}
+
+function computeDropOutcome(
+  eq: EquationState,
+  drag: ActiveDrag,
+): MoveOutcome | null {
+  const { payload, x, y, equalsX, bracketRect } = drag;
+
+  // 1. Check if dropped onto its own fixed bracket rect (to expand)
+  if (
+    payload.kind === "multiplier" &&
+    payload.bracketId &&
+    pointInRect(x, y, bracketRect)
+  ) {
+    return guardSolutionPreserved(
+      eq,
+      expandBracket(eq, payload.fromSide, payload.bracketId),
+    );
+  }
+
+  // 2. Check if crossed the fixed equalsX coordinate
+  if (equalsX === null) return null;
+  const droppedSide: SideName = x < equalsX ? "left" : "right";
+
+  if (droppedSide === payload.fromSide) {
+    return null;
+  }
+
+  let raw: MoveOutcome | null = null;
+  if (payload.kind === "term" && payload.termId) {
+    raw = moveTermAcrossEquals(eq, payload.fromSide, payload.termId);
+  } else if (payload.kind === "multiplier" && payload.termId) {
+    raw = moveMultiplierAcrossEquals(eq, payload.fromSide, payload.termId);
+  } else if (payload.kind === "bracket-only" && payload.bracketId) {
+    raw = moveBracketOnlyAcrossEquals(eq, payload.fromSide, payload.bracketId);
+  } else if (payload.kind === "divisor" && payload.fractionId) {
+    raw = moveDivisorAcrossEquals(eq, payload.fromSide, payload.fractionId);
+  }
+
+  return raw ? guardSolutionPreserved(eq, raw) : null;
+}
+
+const BURST_PARTICLES = [
+  { px: "-22px", py: "-18px", color: "#7482C4" },
+  { px: "24px", py: "-16px", color: "#F9EFE3" },
+  { px: "-20px", py: "20px", color: "#F9EFE3" },
+  { px: "22px", py: "18px", color: "#7482C4" },
+];
+
+function FusionBurst() {
+  return (
+    <span className="pointer-events-none absolute left-1/2 top-1/2 z-20">
+      <span className="anim-fuse-ring absolute h-12 w-12 rounded-full border-2 border-[#7482C4]" />
+      {BURST_PARTICLES.map((p, idx) => (
+        <span
+          key={idx}
+          style={
+            {
+              "--px": p.px,
+              "--py": p.py,
+              backgroundColor: p.color,
+            } as React.CSSProperties
+          }
+          className="anim-fuse-particle absolute h-2 w-2 rounded-full"
+        />
+      ))}
+    </span>
+  );
+}
+
+function playSound(src: string, fallbackSrc?: string) {
+  try {
+    const audio = new Audio(src);
+    if (fallbackSrc) {
+      audio.addEventListener("error", () => playSound(fallbackSrc), {
+        once: true,
+      });
+    }
+    const p = audio.play();
+    if (p && typeof p.catch === "function") {
+      p.catch(() => {});
+    }
+  } catch {
+    // Ignore if sound file is missing or playback is blocked
+  }
+}
+
+function fracToTex(f: Frac, showSign: boolean): string {
+  const prefix = f.n < 0 ? "-" : showSign ? "+" : "";
+  const absN = Math.abs(f.n);
+  if (f.d === 1) return `${prefix}${absN}`;
+  return `${prefix}\\dfrac{${absN}}{${f.d}}`;
+}
+
+function xToTex(coeff: Frac, showSign: boolean): string {
+  const prefix = coeff.n < 0 ? "-" : showSign ? "+" : "";
+  if (isOneF(coeff) || isNegOneF(coeff)) {
+    return `${prefix}x`;
+  }
+  return `${fracToTex(coeff, showSign)}x`;
+}
+
+interface MathLiveInputProps {
+  value: string;
+  onChange: (latex: string) => void;
+  onSubmit: () => void;
+}
+
+function MathLiveInput({ value, onChange, onSubmit }: MathLiveInputProps) {
+  const hostRef = useRef<HTMLDivElement | null>(null);
+  const mfRef = useRef<MathfieldElement | null>(null);
+  const onChangeRef = useRef(onChange);
+  const onSubmitRef = useRef(onSubmit);
+  const initialValueRef = useRef(value);
+
+  useEffect(() => {
+    onChangeRef.current = onChange;
+    onSubmitRef.current = onSubmit;
+  }, [onChange, onSubmit]);
+
+  useEffect(() => {
+    const host = hostRef.current;
+    if (!host) return;
+    const mf = new MathfieldElement();
+    mfRef.current = mf;
+    mf.value = initialValueRef.current;
+    mf.smartFence = true;
+    mf.smartSuperscript = true;
+    mf.mathVirtualKeyboardPolicy = "manual";
+    mf.style.width = "100%";
+    mf.style.backgroundColor = "transparent";
+    mf.style.color = "#303030";
+    mf.style.fontSize = "clamp(1.5rem, 4vw, 2.5rem)";
+    mf.style.fontWeight = "700";
+    mf.style.border = "none";
+    mf.style.outline = "none";
+    mf.style.padding = "0";
+
+    const handleInput = () => {
+      onChangeRef.current(mf.value);
+    };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        onSubmitRef.current();
+      }
+    };
+
+    mf.addEventListener("input", handleInput);
+    mf.addEventListener("keydown", handleKeyDown);
+    host.replaceChildren(mf);
+    mf.focus();
+
+    return () => {
+      mf.removeEventListener("input", handleInput);
+      mf.removeEventListener("keydown", handleKeyDown);
+      mfRef.current = null;
+      host.replaceChildren();
+    };
+  }, []);
+
+  return (
+    <div
+      onClick={() => mfRef.current?.focus()}
+      className="box-border flex min-h-[128px] w-full cursor-text items-center rounded-2xl border-[3px] border-[#303030] bg-[#F9EFE3] px-5 py-3"
+    >
+      <div ref={hostRef} className="w-full" />
+    </div>
+  );
+}
+
+const TUTORIAL_LATEX = "\\frac{2(x - 1) + 4}{3} = x - 2";
+
+function createTutorialInitial(): EquationState {
+  const res = parseLatexEquation(TUTORIAL_LATEX);
+  if (res.ok) return res.state;
+  return LEVELS[0].initial();
+}
+
+interface TutorialStage {
+  key: string;
+  text: string;
+  targetIds: string[];
+  destTarget?:
+    | { kind: "across"; toSide: SideName }
+    | { kind: "bracket"; bracketId: string };
+}
+
+function TutorialCircle() {
+  return (
+    <span
+      aria-hidden="true"
+      data-tutorial-source="true"
+      className="pointer-events-none absolute -inset-2 rounded-full border-[3px] border-dashed border-[#FF8B7B] motion-safe:animate-pulse"
+    />
+  );
+}
+
+function getTutorialStage(eq: EquationState): TutorialStage {
+  const solved = checkSolvedSide(eq);
+  if (solved) {
+    if (solved.negativeX) {
+      return {
+        key: "negate",
+        text: "That's correct! But... I would reccomend you to tap the circled ×(−1) button to make the whole equation positive.",
+        targetIds: ["__negate__"],
+      };
+    }
+    if (solved.xSide === "right") {
+      return {
+        key: "swap",
+        text: "Woohoo! You got x all by itself on the right! Tap the circled Swap button (⇄) to put x on the left.",
+        targetIds: ["__swap__"],
+      };
+    }
+    return {
+      key: "done",
+      text: "Purr-fect! You solved it and learned every move! Try Levels 1–5 or write your own equation anytime.",
+      targetIds: [],
+    };
+  }
+
+  const fracSide: SideName | null = eq.left.terms.some(
+    (t) => t.kind === "fraction",
+  )
+    ? "left"
+    : eq.right.terms.some((t) => t.kind === "fraction")
+      ? "right"
+      : null;
+  const fracTerm =
+    fracSide !== null
+      ? eq[fracSide].terms.find((t) => t.kind === "fraction")
+      : undefined;
+  if (fracTerm && fracTerm.kind === "fraction" && fracSide) {
+    const denTarget =
+      fracTerm.den.length === 1 && fracTerm.den[0].kind === "const"
+        ? fracTerm.den[0].id
+        : `div:${fracTerm.id}`;
+    return {
+      key: "fraction",
+      text: "Welcome! I'm Damian, your virtual assistant. Drag the circled 3 across = to multiply the whole other side!",
+      targetIds: [denTarget],
+      destTarget: {
+        kind: "across",
+        toSide: fracSide === "left" ? "right" : "left",
+      },
+    };
+  }
+
+  const bracketTerm =
+    eq.left.terms.find((t) => t.kind === "bracket") ??
+    eq.right.terms.find((t) => t.kind === "bracket");
+  if (bracketTerm && bracketTerm.kind === "bracket") {
+    const firstFactor = bracketTerm.factors[0];
+    return {
+      key: "bracket",
+      text: "Nice! Now drag the circled multiplier onto its blue bracket to expand it.",
+      targetIds: firstFactor ? [firstFactor.id] : [bracketTerm.id],
+      destTarget: { kind: "bracket", bracketId: bracketTerm.id },
+    };
+  }
+
+  const leftX = eq.left.terms.find((t) => t.kind === "x");
+  const rightX = eq.right.terms.find((t) => t.kind === "x");
+  if (leftX && rightX) {
+    return {
+      key: "group_x",
+      text: "Looking good! Drag the circled x term across = to group all x terms on one side.",
+      targetIds: [rightX.id],
+      destTarget: { kind: "across", toSide: "left" },
+    };
+  }
+
+  const xSide = leftX ? eq.left : eq.right;
+  const constOnXSide = xSide.terms.find((t) => t.kind === "const");
+  const xOnXSide = xSide.terms.find((t) => t.kind === "x");
+  const targetId = constOnXSide
+    ? constOnXSide.id
+    : xOnXSide &&
+        xOnXSide.kind === "x" &&
+        xSide.terms.length === 1 &&
+        !isOneF(xOnXSide.coeff) &&
+        !isNegOneF(xOnXSide.coeff)
+      ? `coeff:${xOnXSide.id}`
+      : xOnXSide?.id;
+
+  return {
+    key: "isolate_x",
+    text: "Almost there! Drag the circled number across = to get x all by itself.",
+    targetIds: targetId ? [targetId] : [],
+    destTarget: targetId
+      ? { kind: "across", toSide: leftX ? "right" : "left" }
+      : undefined,
+  };
+}
+
+export function EquationGame() {
+  const [levelIdx, setLevelIdx] = useState(0);
+  const [mode, setMode] = useState<"levels" | "custom" | "tutorial" | "chat">(
+    "levels",
+  );
+  const [chatMessages, setChatMessages] = useState<ChatMessageData[]>([
+    {
+      id: "preset-welcome",
+      role: "assistant",
+      content: "Hey! Send a message below to test that the chat is working.",
+    },
+  ]);
+  const [customLatex, setCustomLatex] = useState("");
+  const [customInitial, setCustomInitial] = useState<EquationState | null>(
+    null,
+  );
+  const [customError, setCustomError] = useState<string | null>(null);
+  const level = LEVELS[levelIdx];
+
+  const [equation, setEquation] = useState<EquationState>(() =>
+    level.initial(),
+  );
+  const [history, setHistory] = useState<
+    { state: EquationState; stats: GameStats }[]
+  >([]);
+  const [stats, setStats] = useState<GameStats>(initialGameStats);
+  const [hasMoved, setHasMoved] = useState(false);
+  const [eqScale, setEqScale] = useState(1);
+  const [warning, setWarning] = useState<string | null>(null);
+  const [snapErrorId, setSnapErrorId] = useState<string | null>(null);
+  const [fusing, setFusing] = useState<FusionCandidate | null>(null);
+  const [swapping, setSwapping] = useState(false);
+  const [swapVars, setSwapVars] = useState<{ dx: number; dy: number }>({
+    dx: 160,
+    dy: 100,
+  });
+  const [revealId, setRevealId] = useState<string | null>(null);
+  const [hoveredTarget, setHoveredTarget] = useState<string | null>(null);
+  const [muted, setMuted] = useState(false);
+  const [drag, setDrag] = useState<ActiveDrag | null>(null);
+  const [comboMult, setComboMult] = useState(0);
+  const [comboPos, setComboPos] = useState<{ x: number; y: number } | null>(
+    null,
+  );
+  const [eqOffset, setEqOffset] = useState(0);
+  const [eqOffsetReady, setEqOffsetReady] = useState(false);
+  const [counterClear, setCounterClear] = useState(true);
+  const [fusionNonce, setFusionNonce] = useState(0);
+  const [fusionPending, setFusionPending] = useState(false);
+  const [showTileColors, setShowTileColors] = useState(true);
+  const [tutorialFusionIntro, setTutorialFusionIntro] = useState<
+    "pending" | "showing" | "dismissed"
+  >("pending");
+  const [tutorialArrow, setTutorialArrow] = useState<{
+    d: string;
+    headPoints: string;
+  } | null>(null);
+  const modeRef = useRef(mode);
+  useEffect(() => {
+    modeRef.current = mode;
+  }, [mode]);
+
+  const equalsRef = useRef<HTMLDivElement | null>(null);
+  const leftSideRef = useRef<HTMLDivElement | null>(null);
+  const rightSideRef = useRef<HTMLDivElement | null>(null);
+  const eqContainerRef = useRef<HTMLDivElement | null>(null);
+  const counterRef = useRef<HTMLDivElement | null>(null);
+  const mainRef = useRef<HTMLElement | null>(null);
+  const topAreaRef = useRef<HTMLDivElement | null>(null);
+  const eqRowRef = useRef<HTMLDivElement | null>(null);
+  const warningTimerRef = useRef<number | null>(null);
+  const swapTimerRef = useRef<number | null>(null);
+  const dragRef = useRef<ActiveDrag | null>(null);
+  const pendingMoveRef = useRef(false);
+  const manualFusionRef = useRef<FusionCandidate | null>(null);
+  const manualPreStatsRef = useRef<GameStats | null>(null);
+  const justSwappedRef = useRef(false);
+  const statsRef = useRef(stats);
+  const mutedRef = useRef(muted);
+  useEffect(() => {
+    statsRef.current = stats;
+  }, [stats]);
+  useEffect(() => {
+    mutedRef.current = muted;
+  }, [muted]);
+
+  const solvedResult = checkSolvedSide(equation);
+  const solvedValue = solvedResult?.value ?? null;
+  const gameVisible = !(mode === "custom" && customInitial === null);
+  const showSolvedBanner =
+    mode !== "chat" &&
+    gameVisible &&
+    solvedResult !== null &&
+    fusing === null &&
+    findFusionCandidate(equation) === null;
+
+  const tutorialStage = useMemo(() => {
+    if (mode !== "tutorial") return null;
+    if (tutorialFusionIntro === "showing") {
+      return {
+        key: "fusion_intro",
+        text: "Look at that! Like terms fuse together automatically when they're on the same side. On custom equations you can manually fuse terms together!",
+        targetIds: [],
+      };
+    }
+    return getTutorialStage(equation);
+  }, [mode, equation, tutorialFusionIntro]);
+  const showTutorialCircle =
+    mode === "tutorial" && !drag?.isDragging && !fusing && !swapping;
+  const tutorialTargets = useMemo(
+    () =>
+      new Set(
+        showTutorialCircle && tutorialStage ? tutorialStage.targetIds : [],
+      ),
+    [showTutorialCircle, tutorialStage],
+  );
+
+  const showWarning = useCallback((msg: string, errorId?: string) => {
+    setWarning(msg);
+    if (errorId) {
+      setSnapErrorId(errorId);
+      window.setTimeout(() => setSnapErrorId(null), 350);
+    }
+    if (warningTimerRef.current) window.clearTimeout(warningTimerRef.current);
+    warningTimerRef.current = window.setTimeout(() => {
+      setWarning(null);
+    }, 2600);
+  }, []);
+
+  const applyOutcome = useCallback(
+    (outcome: MoveOutcome, errorId?: string) => {
+      const checked = guardSolutionPreserved(equation, outcome);
+      if (!checked.ok) {
+        showWarning(checked.reason, errorId);
+        return;
+      }
+      setHistory((prev) => [...prev, { state: equation, stats }]);
+      setEquation(checked.state);
+      setStats((s) => statsAfterMove(s));
+      setHasMoved(true);
+      setWarning(null);
+      pendingMoveRef.current = true;
+    },
+    [equation, showWarning, stats],
+  );
+
+  const startManualFusion = useCallback(
+    (candidate: FusionCandidate) => {
+      if (fusing !== null || swapping || fusionPending) return;
+      manualFusionRef.current = candidate;
+      manualPreStatsRef.current = stats;
+      setStats((s) => statsAfterMove(s));
+      setHasMoved(true);
+      setWarning(null);
+      pendingMoveRef.current = true;
+      setFusionPending(true);
+      setFusionNonce((n) => n + 1);
+    },
+    [fusing, swapping, fusionPending, stats],
+  );
+
+  const handleSwapSides = () => {
+    if (drag?.isDragging || fusing !== null || swapping || fusionPending)
+      return;
+    const leftRect = leftSideRef.current?.getBoundingClientRect();
+    const rightRect = rightSideRef.current?.getBoundingClientRect();
+    const eqRect = equalsRef.current?.getBoundingClientRect();
+    if (leftRect && rightRect && eqRect) {
+      const cxL = leftRect.left + leftRect.width / 2;
+      const cxR = rightRect.left + rightRect.width / 2;
+      const dx = (cxR - cxL) / (eqScale || 1);
+      const maxH =
+        Math.max(leftRect.height, rightRect.height, eqRect.height) /
+        (eqScale || 1);
+      const dy = Math.min(Math.max(84, maxH * 0.72 + 28), 165);
+      setSwapVars({ dx, dy });
+    }
+    setSwapping(true);
+    setWarning(null);
+    if (swapTimerRef.current) window.clearTimeout(swapTimerRef.current);
+    swapTimerRef.current = window.setTimeout(() => {
+      justSwappedRef.current = true;
+      setHistory((prev) => [
+        ...prev,
+        { state: equation, stats: statsRef.current },
+      ]);
+      setEquation((prev) => swapEquationSides(prev));
+      setHasMoved(true);
+      setSwapping(false);
+      if (!mutedRef.current) {
+        playSound("/swap-effect.wav");
+      }
+    }, 800);
+  };
+
+  const handleNegateSides = () => {
+    if (drag?.isDragging || fusing !== null || swapping || fusionPending)
+      return;
+    setHistory((prev) => [
+      ...prev,
+      { state: equation, stats: statsRef.current },
+    ]);
+    setEquation((prev) => negateEquationSides(prev));
+    setHasMoved(true);
+    setWarning(null);
+  };
+
+  const selectLevel = (idx: number) => {
+    if (swapTimerRef.current) window.clearTimeout(swapTimerRef.current);
+    setSwapping(false);
+    pendingMoveRef.current = false;
+    clearPendingFusion();
+    setStats(statsReset());
+    setLevelIdx(idx);
+    setEquation(LEVELS[idx].initial());
+    setHistory([]);
+    setHasMoved(false);
+    setWarning(null);
+    setFusing(null);
+    setComboMult(0);
+  };
+
+  const handleUndo = () => {
+    if (history.length === 0) return;
+    if (swapTimerRef.current) window.clearTimeout(swapTimerRef.current);
+    setSwapping(false);
+    pendingMoveRef.current = false;
+    clearPendingFusion();
+    const prev = history[history.length - 1];
+    setHistory((h) => h.slice(0, -1));
+    setEquation(prev.state);
+    setStats(statsAfterUndo(prev.stats));
+    setWarning(null);
+    setFusing(null);
+  };
+
+  const handleReset = () => {
+    if (swapTimerRef.current) window.clearTimeout(swapTimerRef.current);
+    setSwapping(false);
+    pendingMoveRef.current = false;
+    clearPendingFusion();
+    setStats(statsReset());
+    setComboMult(0);
+    if (mode === "custom" && customInitial) {
+      setEquation(cloneState(customInitial));
+    } else if (mode === "tutorial") {
+      setEquation(createTutorialInitial());
+    } else {
+      setEquation(level.initial());
+    }
+    setHistory([]);
+    setHasMoved(false);
+    setWarning(null);
+    setFusing(null);
+    setTutorialFusionIntro("pending");
+  };
+
+  const handleStartCustom = () => {
+    if (swapTimerRef.current) window.clearTimeout(swapTimerRef.current);
+    setSwapping(false);
+    pendingMoveRef.current = false;
+    clearPendingFusion();
+    const parsed = parseLatexEquation(customLatex);
+    if (!parsed.ok) {
+      setCustomError(parsed.reason);
+      return;
+    }
+    setCustomError(null);
+    setCustomInitial(parsed.state);
+    setEquation(cloneState(parsed.state));
+    setStats(statsReset());
+    setComboMult(0);
+    setHistory([]);
+    setHasMoved(false);
+    setWarning(null);
+    setFusing(null);
+    setTutorialFusionIntro("pending");
+  };
+
+  const switchMode = (nextMode: "levels" | "custom" | "tutorial" | "chat") => {
+    if (swapTimerRef.current) window.clearTimeout(swapTimerRef.current);
+    setSwapping(false);
+    pendingMoveRef.current = false;
+    clearPendingFusion();
+    setMode(nextMode);
+    setWarning(null);
+    setFusing(null);
+    if (nextMode === "chat") {
+      return;
+    }
+    setStats(statsReset());
+    setComboMult(0);
+    setHistory([]);
+    setHasMoved(false);
+    setTutorialFusionIntro("pending");
+    if (nextMode === "levels") {
+      setCustomError(null);
+      setEquation(LEVELS[levelIdx].initial());
+    } else if (nextMode === "tutorial") {
+      setCustomError(null);
+      setEquation(createTutorialInitial());
+    } else {
+      setCustomInitial(null);
+      setCustomError(null);
+    }
+  };
+
+  const handleChatSend = (text: string, files: File[]) => {
+    const fileLabel =
+      files.length > 0
+        ? `${text ? "\n" : ""}[Attached: ${files.map((f) => f.name).join(", ")}]`
+        : "";
+    const userMsg: ChatMessageData = {
+      id: `u-${Date.now()}`,
+      role: "user",
+      content: `${text}${fileLabel}`,
+    };
+    const replyMsg: ChatMessageData = {
+      id: `a-${Date.now() + 1}`,
+      role: "assistant",
+      content: text
+        ? `Message received: "${text}"${files.length > 0 ? ` (with ${files.length} attachment${files.length === 1 ? "" : "s"})` : ""}`
+        : `Received ${files.length} attachment${files.length === 1 ? "" : "s"}.`,
+    };
+    setChatMessages((prev) => [...prev, userMsg, replyMsg]);
+  };
+
+  const clearPendingFusion = () => {
+    manualFusionRef.current = null;
+    manualPreStatsRef.current = null;
+    setFusionPending(false);
+  };
+
+  // 1-second wait, then 1.38s 5-stage magnetic fusion animation, then reveal (only after a player move)
+  useEffect(() => {
+    if (!hasMoved || drag?.isDragging) return;
+    const manual = manualFusionRef.current;
+    manualFusionRef.current = null;
+    const wasSwap = justSwappedRef.current;
+    justSwappedRef.current = false;
+    // A swap only swaps sides: it must never trigger fusion by itself.
+    const candidate =
+      manual ?? (wasSwap ? null : findFusionCandidate(equation));
+    if (manual) setFusionPending(false);
+    if (!candidate) {
+      setFusing(null);
+      if (pendingMoveRef.current) {
+        pendingMoveRef.current = false;
+        setStats((s) => statsAfterMoveWithoutFusion(s));
+      }
+      return;
+    }
+    pendingMoveRef.current = false;
+
+    let animTimer: number | null = null;
+    let impactTimer: number | null = null;
+    let revealTimer: number | null = null;
+    const waitTimer = window.setTimeout(
+      () => {
+        const mult = nextFusionMultiplier(statsRef.current);
+        const isCombo = mult >= 2;
+        if (isCombo) {
+          const eqRect = eqContainerRef.current?.getBoundingClientRect();
+          const topBottom =
+            topAreaRef.current?.getBoundingClientRect().bottom ?? 0;
+          if (eqRect) {
+            // When the counter is showing it occupies ~56px above the equation;
+            // lift the badge above it so they never overlap.
+            const counterZone = counterRef.current ? 56 : 0;
+            const gap = 14;
+            const badgeH = 44;
+            const drift = 30;
+            const minTop = topBottom + 8 + drift;
+            const top = Math.max(
+              minTop,
+              eqRect.top - counterZone - gap - badgeH,
+            );
+            const halfW = 34;
+            const cx = Math.min(
+              Math.max(eqRect.left + eqRect.width / 2, halfW + 8),
+              window.innerWidth - halfW - 8,
+            );
+            setComboPos({ x: cx, y: top });
+          } else {
+            setComboPos(null);
+          }
+        }
+        setComboMult(isCombo ? mult : 0);
+        setFusing(candidate);
+        // Play impact sound at the exact moment the tiles hit (~75% of 1380ms)
+        impactTimer = window.setTimeout(() => {
+          if (!mutedRef.current) {
+            playSound(
+              isCombo ? "/double-effect.wav" : "/effect.wav",
+              isCombo ? "/effect.wav" : undefined,
+            );
+          }
+        }, 1035);
+        animTimer = window.setTimeout(() => {
+          setFusing(null);
+          setComboMult(0);
+          const res = applyFusion(equation, candidate);
+          const checked = res.ok
+            ? guardSolutionPreserved(equation, { ok: true, state: res.state })
+            : res;
+          if (checked.ok) {
+            // A manual fusion counts as one move: restore the pre-move stats
+            // snapshot so a single Undo reverses the whole thing.
+            const preStats = manualPreStatsRef.current;
+            manualPreStatsRef.current = null;
+            setHistory((prev) => [
+              ...prev,
+              { state: equation, stats: preStats ?? statsRef.current },
+            ]);
+            setStats((s) => statsAfterFusion(s));
+            setEquation(checked.state);
+            setRevealId(res.ok ? res.resultId : null);
+            revealTimer = window.setTimeout(() => setRevealId(null), 360);
+            if (modeRef.current === "tutorial") {
+              setTutorialFusionIntro((prev) =>
+                prev === "pending" ? "showing" : prev,
+              );
+            }
+          }
+        }, 1380);
+      },
+      manual ? 0 : 1000,
+    );
+
+    return () => {
+      manualPreStatsRef.current = null;
+      window.clearTimeout(waitTimer);
+      if (impactTimer) window.clearTimeout(impactTimer);
+      if (animTimer) window.clearTimeout(animTimer);
+      if (revealTimer) window.clearTimeout(revealTimer);
+    };
+  }, [equation, drag?.isDragging, hasMoved, fusionNonce]);
+
+  // Pointer drag & tap lifecycle
+  useEffect(() => {
+    if (!drag) return;
+
+    const handleMove = (e: PointerEvent) => {
+      const current = dragRef.current;
+      if (!current) return;
+      const dx = e.clientX - current.startX;
+      const dy = e.clientY - current.startY;
+      const moved = current.isDragging || Math.hypot(dx, dy) >= 8;
+      if (!current.isDragging && moved && current.sourceEl) {
+        current.sourceEl.style.visibility = "hidden";
+      }
+      const fusionHover = moved
+        ? computeFusionHover(equation, current.payload, e.clientX, e.clientY)
+        : null;
+      const updated: ActiveDrag = {
+        ...current,
+        x: e.clientX,
+        y: e.clientY,
+        isDragging: moved,
+        fusionHover,
+      };
+      dragRef.current = updated;
+      setDrag(updated);
+    };
+
+    const handleUp = () => {
+      const current = dragRef.current;
+      dragRef.current = null;
+      setDrag(null);
+      setHoveredTarget(null);
+      if (!current) return;
+      if (current.sourceEl) {
+        current.sourceEl.style.visibility = "";
+      }
+
+      const { payload, isDragging } = current;
+
+      // Tap gesture (did not drag)
+      if (!isDragging) {
+        if (payload.kind === "divisor" && payload.fractionId) {
+          applyOutcome(
+            distributeDivisor(equation, payload.fromSide, payload.fractionId),
+          );
+        } else if (payload.kind === "term" && payload.termId) {
+          applyOutcome(
+            tapToFactoriseOrCombine(equation, payload.fromSide, payload.termId),
+            payload.termId,
+          );
+        }
+        return;
+      }
+
+      // Drop gesture: uses exact same computeDropOutcome & frozen drop zones as live preview
+      const fusion = computeFusionHover(
+        equation,
+        payload,
+        current.x,
+        current.y,
+      );
+      if (fusion?.candidate) {
+        startManualFusion(fusion.candidate);
+        return;
+      }
+      const outcome = computeDropOutcome(equation, current);
+      if (outcome) {
+        applyOutcome(outcome, payload.termId);
+        return;
+      }
+      if (fusion?.reason) {
+        showWarning(fusion.reason, payload.termId);
+      }
+    };
+
+    window.addEventListener("pointermove", handleMove);
+    window.addEventListener("pointerup", handleUp);
+    window.addEventListener("pointercancel", handleUp);
+    return () => {
+      window.removeEventListener("pointermove", handleMove);
+      window.removeEventListener("pointerup", handleUp);
+      window.removeEventListener("pointercancel", handleUp);
+    };
+  }, [drag !== null, equation, applyOutcome, startManualFusion, showWarning]);
+
+  const startPointer = (e: React.PointerEvent, payload: DragPayload) => {
+    e.stopPropagation();
+    if (solvedValue !== null || swapping || fusionPending) return;
+    const eqRect = equalsRef.current?.getBoundingClientRect();
+    const equalsX = eqRect ? eqRect.left + eqRect.width / 2 : null;
+    const bracketEl = payload.bracketId
+      ? document.querySelector(`[data-bracket-id="${payload.bracketId}"]`)
+      : null;
+    const bracketRect = bracketEl ? bracketEl.getBoundingClientRect() : null;
+
+    const next: ActiveDrag = {
+      payload,
+      ghostHtml: (e.currentTarget as HTMLElement).outerHTML,
+      sourceEl: e.currentTarget as HTMLElement,
+      startX: e.clientX,
+      startY: e.clientY,
+      x: e.clientX,
+      y: e.clientY,
+      isDragging: false,
+      equalsX,
+      bracketRect,
+      fusionHover: null,
+    };
+    dragRef.current = next;
+    setDrag(next);
+  };
+
+  const isFusingTile = (id: string) => {
+    if (!fusing) return false;
+    if (fusing.type === "coeffx") return fusing.termId === id;
+    if (fusing.type === "xfrac") return fusing.xId === id || fusing.fracId === id;
+    if (fusing.type === "pair" || fusing.type === "product") {
+      return fusing.firstId === id || fusing.secondId === id;
+    }
+    return fusing.numId === id || fusing.denId === id;
+  };
+
+  const fusingAnimClass = (id: string): string => {
+    if (!fusing) return "";
+    if (fusing.type === "coeffx") {
+      return fusing.termId === id ? "anim-fuse-left" : "";
+    }
+    if (fusing.type === "xfrac") {
+      if (fusing.xId === id) return "anim-fuse-left";
+      if (fusing.fracId === id) return "anim-fuse-right";
+      return "";
+    }
+    if (fusing.type === "pair" || fusing.type === "product") {
+      if (fusing.firstId === id) return "anim-fuse-left";
+      if (fusing.secondId === id) return "anim-fuse-right";
+    } else {
+      if (fusing.numId === id) return "anim-fuse-down";
+      if (fusing.denId === id) return "anim-fuse-up";
+    }
+    return "";
+  };
+
+  const isBurstAnchor = (id: string) =>
+    fusing !== null &&
+    (((fusing.type === "pair" || fusing.type === "product") &&
+      fusing.secondId === id) ||
+      (fusing.type === "coeffx" && fusing.termId === id) ||
+      (fusing.type === "xfrac" && fusing.fracId === id) ||
+      (fusing.type === "fraction" && fusing.fractionId === id));
+
+  const renderInnerTerm = (
+    t: Term,
+    idx: number,
+    sideName: SideName,
+    extraAnim = "",
+    parentHoverId?: string,
+  ) => {
+    const showSign = idx > 0;
+    if (t.kind === "const") {
+      return (
+        <span
+          key={t.id}
+          className={`rounded-xl text-[#303030] transition-all duration-300 ease-out ${
+            showTileColors
+              ? "bg-[#FBB04C] px-3 py-1.5"
+              : "bg-transparent px-0.5 py-0.5"
+          } ${extraAnim}`}
+        >
+          <MathTex tex={fracToTex(t.value, showSign)} />
+        </span>
+      );
+    }
+    if (t.kind === "x") {
+      return (
+        <span
+          key={t.id}
+          className={`rounded-xl text-[#303030] transition-all duration-300 ease-out ${
+            showTileColors
+              ? "bg-[#FF8B7B] px-3 py-1.5"
+              : "bg-transparent px-0.5 py-0.5"
+          } ${extraAnim}`}
+        >
+          <MathTex tex={xToTex(t.coeff, showSign)} />
+        </span>
+      );
+    }
+    if (t.kind === "bracket") {
+      const bf = bracketFactor(t);
+      const isNegOne = isNegOneF(bf);
+      const isPlainOne = isOneF(bf);
+      const showNumericFactor = !isNegOne && !isPlainOne;
+      const innerBracketHoverId = `inner-bracket:${t.id}`;
+      return (
+        <span
+          key={t.id}
+          className={`inline-flex items-center transition-all duration-300 ease-out ${
+            showTileColors ? "gap-1" : "gap-0"
+          } ${extraAnim}`}
+        >
+          {(isNegOne || (isPlainOne && showSign)) && (
+            <span className="font-black text-[#303030]">
+              {isNegOne ? "−" : "+"}
+            </span>
+          )}
+          {showNumericFactor && (
+            <span
+              className={`rounded-xl text-[#303030] transition-all duration-300 ease-out ${
+                showTileColors
+                  ? "bg-[#FBB04C] px-3 py-1.5"
+                  : "bg-transparent px-0.5 py-0.5"
+              }`}
+            >
+              <MathTex tex={fracToTex(bf, showSign)} />
+            </span>
+          )}
+          <span
+            data-bracket-id={t.id}
+            onPointerEnter={(e) => {
+              e.stopPropagation();
+              setHoveredTarget(innerBracketHoverId);
+            }}
+            onPointerLeave={(e) => {
+              e.stopPropagation();
+              setHoveredTarget(parentHoverId ?? null);
+            }}
+            onPointerDown={(e) => {
+              e.stopPropagation();
+              setHoveredTarget(innerBracketHoverId);
+              startPointer(e, {
+                kind: "bracket-only",
+                fromSide: sideName,
+                termId: t.id,
+                bracketId: t.id,
+                tex: "(x)",
+                tileColor: "#7482C4",
+              });
+            }}
+            className={`touch-none inline-flex cursor-grab items-center rounded-xl border-2 text-[#303030] transition-all duration-300 ease-out active:cursor-grabbing ${
+              showTileColors
+                ? "gap-1 border-[#F9EFE3] bg-[#7482C4] px-2.5 py-1"
+                : "gap-0.5 border-transparent bg-transparent px-0.5 py-0.5"
+            } ${
+              hoveredTarget === innerBracketHoverId
+                ? "ring-4 ring-[#303030]"
+                : ""
+            }`}
+          >
+            <MathTex tex="(" />
+            {t.inner.map((innerT, i) =>
+              renderInnerTerm(innerT, i, sideName, "", innerBracketHoverId),
+            )}
+            <MathTex tex=")" />
+          </span>
+        </span>
+      );
+    }
+    if (t.kind === "fraction") {
+      const fracSign = t.sign ?? 1;
+      const showFracPrefix = fracSign === -1 || showSign;
+      return (
+        <span key={t.id} className="inline-flex items-center gap-1.5">
+          {showFracPrefix && (
+            <span className="font-black text-[#303030]">
+              {fracSign === -1 ? "−" : "+"}
+            </span>
+          )}
+          <span className="inline-flex flex-col items-center gap-1.5">
+            <span className="flex flex-nowrap items-center justify-center gap-1">
+              {t.num.map((nt, i) =>
+                renderInnerTerm(nt, i, sideName, "", parentHoverId),
+              )}
+            </span>
+            <span className="h-0.5 w-full rounded-full bg-[#303030]" />
+            <span className="flex flex-nowrap items-center justify-center gap-1">
+              {t.den.map((dt, i) =>
+                renderInnerTerm(dt, i, sideName, "", parentHoverId),
+              )}
+            </span>
+          </span>
+        </span>
+      );
+    }
+    return null;
+  };
+
+  const renderTerm = (
+    t: Term,
+    idx: number,
+    sideName: SideName,
+    sideTermsCount: number,
+  ) => {
+    const showSign = idx > 0;
+    const fusingThis = isFusingTile(t.id);
+    const shakeThis = snapErrorId === t.id;
+
+    if (t.kind === "const") {
+      return (
+        <button
+          key={t.id}
+          type="button"
+          onPointerDown={(e) =>
+            startPointer(e, {
+              kind: "term",
+              fromSide: sideName,
+              termId: t.id,
+              tex: fracToTex(t.value, false),
+              tileColor: "#FBB04C",
+            })
+          }
+          className={`relative touch-none cursor-grab rounded-2xl text-3xl font-bold text-[#303030] transition-all duration-300 ease-out hover:ring-4 hover:ring-[#303030] active:cursor-grabbing sm:text-5xl ${
+            showTileColors
+              ? "px-4 py-2.5 sm:px-5 sm:py-3"
+              : "px-1 py-1 sm:px-1.5 sm:py-1.5"
+          } ${
+            fusingThis
+              ? "bg-[#7482C4]"
+              : showTileColors
+                ? "bg-[#FBB04C]"
+                : "bg-transparent"
+          } ${fusingAnimClass(t.id)} ${revealId === t.id ? "anim-fuse-reveal" : ""} ${
+            shakeThis ? "scale-95 opacity-70" : ""
+          }`}
+        >
+          <MathTex tex={fracToTex(t.value, showSign)} />
+          {isBurstAnchor(t.id) && <FusionBurst />}
+          {tutorialTargets.has(t.id) && <TutorialCircle />}
+        </button>
+      );
+    }
+
+    if (t.kind === "x") {
+      const hasCoeffPill =
+        sideTermsCount === 1 && !isOneF(t.coeff) && !isNegOneF(t.coeff);
+      const coeffFusing =
+        fusing !== null && fusing.type === "coeffx" && fusing.termId === t.id;
+
+      if (hasCoeffPill) {
+        return (
+          <div
+            key={t.id}
+            className={`flex items-center transition-all duration-300 ease-out ${
+              showTileColors ? "gap-1" : "gap-0"
+            }`}
+          >
+            <button
+              type="button"
+              onPointerDown={(e) =>
+                startPointer(e, {
+                  kind: "multiplier",
+                  fromSide: sideName,
+                  termId: t.id,
+                  tex: fracToTex(t.coeff, false),
+                  tileColor: "#FBB04C",
+                })
+              }
+              className={`relative touch-none cursor-grab rounded-2xl text-3xl font-bold text-[#303030] transition-all duration-300 ease-out hover:ring-4 hover:ring-[#303030] active:cursor-grabbing sm:text-5xl ${
+                showTileColors
+                  ? "bg-[#FBB04C] px-3.5 py-2.5 sm:px-4 sm:py-3"
+                  : "bg-transparent px-0.5 py-1 sm:px-1 sm:py-1.5"
+              } ${coeffFusing ? "anim-fuse-right bg-[#7482C4]" : ""}`}
+            >
+              <MathTex tex={fracToTex(t.coeff, false)} />
+              {tutorialTargets.has(`coeff:${t.id}`) && <TutorialCircle />}
+            </button>
+            <button
+              type="button"
+              onPointerDown={(e) =>
+                startPointer(e, {
+                  kind: "term",
+                  fromSide: sideName,
+                  termId: t.id,
+                  tex: xToTex(t.coeff, false),
+                  tileColor: "#FF8B7B",
+                })
+              }
+              className={`relative touch-none cursor-grab rounded-2xl text-3xl font-bold text-[#303030] transition-all duration-300 ease-out hover:ring-4 hover:ring-[#303030] active:cursor-grabbing sm:text-5xl ${
+                showTileColors
+                  ? "px-4 py-2.5 sm:px-5 sm:py-3"
+                  : "px-0.5 py-1 sm:px-1 sm:py-1.5"
+              } ${
+                fusingThis
+                  ? "bg-[#7482C4]"
+                  : showTileColors
+                    ? "bg-[#FF8B7B]"
+                    : "bg-transparent"
+              } ${fusingAnimClass(t.id)} ${revealId === t.id ? "anim-fuse-reveal" : ""}`}
+            >
+              <MathTex tex="x" />
+              {isBurstAnchor(t.id) && <FusionBurst />}
+              {tutorialTargets.has(t.id) && <TutorialCircle />}
+            </button>
+          </div>
+        );
+      }
+
+      return (
+        <button
+          key={t.id}
+          type="button"
+          onPointerDown={(e) =>
+            startPointer(e, {
+              kind: "term",
+              fromSide: sideName,
+              termId: t.id,
+              tex: xToTex(t.coeff, false),
+              tileColor: "#FF8B7B",
+            })
+          }
+          className={`relative touch-none cursor-grab rounded-2xl text-3xl font-bold text-[#303030] transition-all duration-300 ease-out hover:ring-4 hover:ring-[#303030] active:cursor-grabbing sm:text-5xl ${
+            showTileColors
+              ? "px-4 py-2.5 sm:px-5 sm:py-3"
+              : "px-1 py-1 sm:px-1.5 sm:py-1.5"
+          } ${
+            fusingThis
+              ? "bg-[#7482C4]"
+              : showTileColors
+                ? "bg-[#FF8B7B]"
+                : "bg-transparent"
+          } ${fusingAnimClass(t.id)} ${revealId === t.id ? "anim-fuse-reveal" : ""} ${
+            shakeThis ? "scale-95 opacity-70" : ""
+          }`}
+        >
+          <MathTex tex={xToTex(t.coeff, showSign)} />
+          {isBurstAnchor(t.id) && <FusionBurst />}
+          {tutorialTargets.has(t.id) && <TutorialCircle />}
+        </button>
+      );
+    }
+
+    if (t.kind === "fraction") {
+      const denId = t.den[0]?.id ?? "";
+      const denFusing = isFusingTile(denId);
+      const fracSign = t.sign ?? 1;
+      const showFracPrefix = fracSign === -1 || showSign;
+      const fracHoverId = `whole:${t.id}`;
+      const divHoverId = `div:${t.id}`;
+      const isSimpleDenConst = t.den.length === 1 && t.den[0].kind === "const";
+      const numDraggable =
+        t.num.length === 1 &&
+        (t.num[0].kind === "const" || t.num[0].kind === "x");
+
+      return (
+        <div
+          key={t.id}
+          onPointerEnter={(e) => {
+            e.stopPropagation();
+            setHoveredTarget(fracHoverId);
+          }}
+          onPointerLeave={() => setHoveredTarget(null)}
+          onPointerDown={(e) => {
+            setHoveredTarget(fracHoverId);
+            startPointer(e, {
+              kind: "term",
+              fromSide: sideName,
+              termId: t.id,
+              tex: "",
+              tileColor: "#FBB04C",
+            });
+          }}
+          className={`relative inline-flex touch-none cursor-grab items-center rounded-3xl transition-all duration-300 ease-out active:cursor-grabbing ${
+            showTileColors
+              ? `gap-2 ${isFusingTile(t.id) ? "bg-[#7482C4]" : "bg-[#303030]/10"} p-3 sm:p-3.5`
+              : "gap-1 bg-transparent p-1 sm:p-1.5"
+          } ${fusingAnimClass(t.id)} ${
+            hoveredTarget === fracHoverId ? "ring-4 ring-[#303030]" : ""
+          } ${shakeThis ? "scale-95 opacity-70" : ""}`}
+        >
+          {showFracPrefix && (
+            <span className="text-3xl font-black text-[#303030] sm:text-5xl">
+              {fracSign === -1 ? "−" : "+"}
+            </span>
+          )}
+          <div className="relative inline-flex flex-col items-center gap-2">
+            <div className="flex flex-nowrap items-center justify-center gap-1.5 text-2xl font-bold sm:text-4xl">
+              {numDraggable
+                ? t.num.map((nt) => (
+                    <button
+                      key={nt.id}
+                      type="button"
+                      data-fid={nt.id}
+                      onPointerDown={(e) => {
+                        e.stopPropagation();
+                        startPointer(e, {
+                          kind: "numterm",
+                          fromSide: sideName,
+                          fractionId: t.id,
+                          termId: nt.id,
+                          tex: "",
+                          tileColor: "#FBB04C",
+                        });
+                      }}
+                      className={`relative touch-none cursor-grab rounded-xl text-[#303030] transition-all duration-300 ease-out hover:ring-4 hover:ring-[#303030] active:cursor-grabbing ${
+                        showTileColors ? "px-3 py-1.5" : "px-1 py-0.5"
+                      } ${
+                        isFusingTile(nt.id)
+                          ? "bg-[#7482C4]"
+                          : showTileColors
+                            ? "bg-[#FBB04C]"
+                            : "bg-transparent"
+                      } ${fusingAnimClass(nt.id)} ${
+                        revealId === nt.id ? "anim-fuse-reveal" : ""
+                      } ${fuseHoverRing(nt.id)}`}
+                    >
+                      {nt.kind === "const" ? (
+                        <MathTex tex={fracToTex(nt.value, false)} />
+                      ) : nt.kind === "x" ? (
+                        <MathTex tex={xToTex(nt.coeff, false)} />
+                      ) : null}
+                      {tutorialTargets.has(nt.id) && <TutorialCircle />}
+                    </button>
+                  ))
+                : t.num.map((nt, i) =>
+                    renderInnerTerm(
+                      nt,
+                      i,
+                      sideName,
+                      fusingAnimClass(nt.id),
+                      fracHoverId,
+                    ),
+                  )}
+            </div>
+            <div className="h-1 w-full rounded-full bg-[#303030]" />
+            <button
+              type="button"
+              data-fid={isSimpleDenConst ? t.den[0].id : undefined}
+              onPointerEnter={(e) => {
+                e.stopPropagation();
+                setHoveredTarget(divHoverId);
+              }}
+              onPointerLeave={(e) => {
+                e.stopPropagation();
+                setHoveredTarget(fracHoverId);
+              }}
+              onPointerDown={(e) => {
+                e.stopPropagation();
+                setHoveredTarget(divHoverId);
+                startPointer(e, {
+                  kind: "divisor",
+                  fromSide: sideName,
+                  fractionId: t.id,
+                  tex: "",
+                  tileColor: "#FBB04C",
+                });
+              }}
+              className={`relative touch-none flex cursor-grab flex-nowrap items-center justify-center rounded-2xl text-2xl font-bold text-[#303030] transition-all duration-300 ease-out active:cursor-grabbing sm:text-4xl ${
+                isSimpleDenConst
+                  ? `${showTileColors ? "gap-1.5 px-4 py-2 sm:px-5 sm:py-2.5" : "gap-0.5 px-1 py-0.5 sm:px-1.5 sm:py-1"} ${
+                      denFusing
+                        ? "bg-[#7482C4]"
+                        : showTileColors
+                          ? "bg-[#FBB04C]"
+                          : "bg-transparent"
+                    } ${fusingAnimClass(denId)}`
+                  : `${showTileColors ? "gap-1.5 bg-[#303030]/10 px-3 py-2" : "gap-0.5 bg-transparent px-1 py-0.5"}`
+              } ${
+                fuseHoverRing(isSimpleDenConst ? t.den[0].id : "") ||
+                (hoveredTarget === divHoverId ? "ring-4 ring-[#303030]" : "")
+              }`}
+            >
+              {isSimpleDenConst && t.den[0].kind === "const" ? (
+                <MathTex tex={fracToTex(t.den[0].value, false)} />
+              ) : (
+                t.den.map((dt, i) =>
+                  renderInnerTerm(dt, i, sideName, "", divHoverId),
+                )
+              )}
+              {tutorialTargets.has(
+                isSimpleDenConst ? t.den[0].id : `div:${t.id}`,
+              ) && <TutorialCircle />}
+            </button>
+            {isBurstAnchor(t.id) && <FusionBurst />}
+          </div>
+        </div>
+      );
+    }
+
+    // Bracket term: outer touchable outline (whole term), factors (multiplier), blue bracket (bracket-only)
+    const isPlainNegOne =
+      t.factors.length === 1 && isNegOneF(t.factors[0].value);
+    const isPlainOne = t.factors.length === 1 && isOneF(t.factors[0].value);
+    const visibleFactors = !isPlainNegOne && !isPlainOne ? t.factors : [];
+    const wholeHoverId = `whole:${t.id}`;
+    const bracketHoverId = `bracket:${t.id}`;
+
+    return (
+      <div
+        key={t.id}
+        onPointerEnter={(e) => {
+          e.stopPropagation();
+          setHoveredTarget(wholeHoverId);
+        }}
+        onPointerLeave={() => setHoveredTarget(null)}
+        onPointerDown={(e) => {
+          setHoveredTarget(wholeHoverId);
+          startPointer(e, {
+            kind: "term",
+            fromSide: sideName,
+            termId: t.id,
+            tex: "(\\dots)",
+            tileColor: "#7482C4",
+          });
+        }}
+        className={`touch-none flex cursor-grab items-center rounded-3xl transition-all duration-300 ease-out active:cursor-grabbing ${
+          showTileColors
+            ? "gap-1.5 bg-[#303030]/10 p-3 sm:p-3.5"
+            : "gap-0.5 bg-transparent p-1 sm:p-1.5"
+        } ${
+          hoveredTarget === wholeHoverId ? "ring-4 ring-[#303030]" : ""
+        } ${shakeThis ? "scale-95 opacity-70" : ""}`}
+      >
+        {(isPlainNegOne || (isPlainOne && showSign)) && (
+          <button
+            type="button"
+            onPointerEnter={(e) => {
+              e.stopPropagation();
+              setHoveredTarget(`mult:${t.factors[0].id}`);
+            }}
+            onPointerLeave={(e) => {
+              e.stopPropagation();
+              setHoveredTarget(wholeHoverId);
+            }}
+            onPointerDown={(e) => {
+              e.stopPropagation();
+              setHoveredTarget(`mult:${t.factors[0].id}`);
+              startPointer(e, {
+                kind: "multiplier",
+                fromSide: sideName,
+                termId: t.id,
+                bracketId: t.id,
+                tex: isPlainNegOne ? "-" : "+",
+                tileColor: "#FBB04C",
+              });
+            }}
+            className={`relative touch-none cursor-grab rounded-xl px-2 py-1 text-3xl font-black text-[#303030] transition-all sm:text-5xl ${
+              hoveredTarget === `mult:${t.factors[0].id}`
+                ? "ring-4 ring-[#303030]"
+                : ""
+            }`}
+          >
+            {isPlainNegOne ? "−" : "+"}
+            {tutorialTargets.has(t.factors[0].id) && <TutorialCircle />}
+          </button>
+        )}
+        {visibleFactors.map((f, fIdx) => {
+          const multHoverId = `mult:${f.id}`;
+          const fFusing = isFusingTile(f.id);
+          return (
+            <div key={f.id} className="flex items-center gap-1.5">
+              {fIdx > 0 && (
+                <span className="text-2xl font-black text-[#303030] sm:text-3xl">
+                  ×
+                </span>
+              )}
+              <button
+                type="button"
+                data-fid={f.id}
+                onPointerEnter={(e) => {
+                  e.stopPropagation();
+                  setHoveredTarget(multHoverId);
+                }}
+                onPointerLeave={(e) => {
+                  e.stopPropagation();
+                  setHoveredTarget(wholeHoverId);
+                }}
+                onPointerDown={(e) => {
+                  e.stopPropagation();
+                  setHoveredTarget(multHoverId);
+                  startPointer(e, {
+                    kind: "multiplier",
+                    fromSide: sideName,
+                    termId: t.id,
+                    bracketId: t.id,
+                    factorId: f.id,
+                    tex: fracToTex(f.value, fIdx === 0 && showSign),
+                    tileColor: "#FBB04C",
+                  });
+                }}
+                className={`relative touch-none cursor-grab rounded-2xl text-3xl font-bold text-[#303030] transition-all duration-300 ease-out active:cursor-grabbing sm:text-5xl ${
+                  showTileColors
+                    ? "px-3.5 py-2.5 sm:px-4 sm:py-3"
+                    : "px-0.5 py-1 sm:px-1 sm:py-1.5"
+                } ${
+                  fFusing
+                    ? "bg-[#7482C4]"
+                    : showTileColors
+                      ? "bg-[#FBB04C]"
+                      : "bg-transparent"
+                } ${fusingAnimClass(f.id)} ${
+                  revealId === f.id ? "anim-fuse-reveal" : ""
+                } ${
+                  fuseHoverRing(f.id) ||
+                  (hoveredTarget === multHoverId ? "ring-4 ring-[#303030]" : "")
+                }`}
+              >
+                <MathTex tex={fracToTex(f.value, fIdx === 0 && showSign)} />
+                {isBurstAnchor(f.id) && <FusionBurst />}
+                {tutorialTargets.has(f.id) && <TutorialCircle />}
+              </button>
+            </div>
+          );
+        })}
+
+        <div
+          data-bracket-id={t.id}
+          onPointerEnter={(e) => {
+            e.stopPropagation();
+            setHoveredTarget(bracketHoverId);
+          }}
+          onPointerLeave={(e) => {
+            e.stopPropagation();
+            setHoveredTarget(wholeHoverId);
+          }}
+          onPointerDown={(e) => {
+            e.stopPropagation();
+            setHoveredTarget(bracketHoverId);
+            startPointer(e, {
+              kind: "bracket-only",
+              fromSide: sideName,
+              termId: t.id,
+              bracketId: t.id,
+              tex: "(x)",
+              tileColor: "#7482C4",
+            });
+          }}
+          className={`touch-none flex cursor-grab items-center rounded-2xl text-2xl font-bold text-[#303030] transition-all duration-300 ease-out active:cursor-grabbing sm:text-4xl ${
+            showTileColors
+              ? "gap-1.5 bg-[#7482C4] px-3 py-2 sm:px-4 sm:py-2.5"
+              : "gap-0.5 bg-transparent px-1 py-0.5 sm:px-1.5 sm:py-1"
+          } ${hoveredTarget === bracketHoverId ? "ring-4 ring-[#303030]" : ""}`}
+        >
+          <MathTex tex="(" />
+          {t.inner.map((innerT, i) =>
+            renderInnerTerm(innerT, i, sideName, "", bracketHoverId),
+          )}
+          <MathTex tex=")" />
+        </div>
+      </div>
+    );
+  };
+
+  const fuseHoverRing = (id: string) =>
+    drag?.fusionHover?.candidate && drag.fusionHover.targetId === id
+      ? "ring-4 ring-[#7482C4] ring-offset-2 ring-offset-[#F9EFE3]"
+      : "";
+
+  const renderSide = (
+    side: Side,
+    sideName: SideName,
+    previewHighlight?: Set<string>,
+  ) => {
+    return (
+      <div
+        className={`flex flex-nowrap items-center justify-center whitespace-nowrap transition-all duration-300 ease-out ${
+          showTileColors ? "gap-2 sm:gap-3" : "gap-1 sm:gap-1.5"
+        }`}
+      >
+        {side.terms.map((t, i) => {
+          const isNew = previewHighlight && !previewHighlight.has(t.id);
+          return (
+            <div
+              key={t.id}
+              data-fid={t.id}
+              className={
+                isNew || fuseHoverRing(t.id)
+                  ? "rounded-2xl ring-4 ring-[#7482C4] ring-offset-2 ring-offset-[#F9EFE3]"
+                  : ""
+              }
+            >
+              {renderTerm(t, i, sideName, side.terms.length)}
+            </div>
+          );
+        })}
+      </div>
+    );
+  };
+
+  const dragPreviewOutcome =
+    drag?.isDragging && !drag.fusionHover?.candidate
+      ? computeDropOutcome(equation, drag)
+      : null;
+  const isIllegalHover = dragPreviewOutcome !== null && !dragPreviewOutcome.ok;
+  const displayedEquation = dragPreviewOutcome?.ok
+    ? dragPreviewOutcome.state
+    : equation;
+  const existingIds = dragPreviewOutcome?.ok
+    ? collectEquationIds(equation)
+    : undefined;
+  const activeWarning = isIllegalHover ? dragPreviewOutcome.reason : warning;
+  const ghostVisible =
+    drag?.isDragging === true &&
+    dragPreviewOutcome?.ok !== true &&
+    !drag?.fusionHover?.candidate;
+
+  useLayoutEffect(() => {
+    const updateArrow = () => {
+      const destTarget =
+        showTutorialCircle && tutorialStage && "destTarget" in tutorialStage
+          ? tutorialStage.destTarget
+          : undefined;
+      const wrapEl = eqContainerRef.current;
+      if (!destTarget || !wrapEl) {
+        setTutorialArrow(null);
+        return;
+      }
+      const srcEl = wrapEl.querySelector<HTMLElement>(
+        '[data-tutorial-source="true"]',
+      );
+      if (!srcEl) {
+        setTutorialArrow(null);
+        return;
+      }
+      const wrapRect = wrapEl.getBoundingClientRect();
+      const srcRect = srcEl.getBoundingClientRect();
+      const sx = srcRect.left - wrapRect.left + srcRect.width / 2;
+      const sy = srcRect.bottom - wrapRect.top + 4;
+
+      let ex = sx;
+      let ey = sy;
+      if (destTarget.kind === "across") {
+        const eqEl = equalsRef.current;
+        if (!eqEl) {
+          setTutorialArrow(null);
+          return;
+        }
+        const eqRect = eqEl.getBoundingClientRect();
+        ex =
+          (destTarget.toSide === "right"
+            ? eqRect.right + 20
+            : eqRect.left - 20) - wrapRect.left;
+        ey = eqRect.bottom - wrapRect.top + 6;
+      } else {
+        const brEl = wrapEl.querySelector<HTMLElement>(
+          `[data-bracket-id="${destTarget.bracketId}"]`,
+        );
+        if (!brEl) {
+          setTutorialArrow(null);
+          return;
+        }
+        const brRect = brEl.getBoundingClientRect();
+        ex = brRect.left - wrapRect.left + brRect.width * 0.35;
+        ey = brRect.bottom - wrapRect.top + 6;
+      }
+
+      const cx = (sx + ex) / 2;
+      const arcDrop = Math.min(72, Math.max(38, Math.abs(ex - sx) * 0.28));
+      const cy = Math.max(sy, ey) + arcDrop;
+      const d = `M ${sx.toFixed(1)} ${sy.toFixed(1)} Q ${cx.toFixed(1)} ${cy.toFixed(1)} ${ex.toFixed(1)} ${ey.toFixed(1)}`;
+
+      const angle = Math.atan2(ey - cy, ex - cx);
+      const wing = 14;
+      const x1 = ex + wing * Math.cos(angle + Math.PI - 0.55);
+      const y1 = ey + wing * Math.sin(angle + Math.PI - 0.55);
+      const x2 = ex + wing * Math.cos(angle + Math.PI + 0.55);
+      const y2 = ey + wing * Math.sin(angle + Math.PI + 0.55);
+      const headPoints = `M ${x1.toFixed(1)} ${y1.toFixed(1)} L ${ex.toFixed(1)} ${ey.toFixed(1)} L ${x2.toFixed(1)} ${y2.toFixed(1)}`;
+      setTutorialArrow({ d, headPoints });
+    };
+
+    updateArrow();
+    const raf = window.requestAnimationFrame(updateArrow);
+    const rowEl = eqRowRef.current;
+    const ro =
+      typeof ResizeObserver !== "undefined" && rowEl
+        ? new ResizeObserver(updateArrow)
+        : null;
+    if (ro && rowEl) ro.observe(rowEl);
+    rowEl?.addEventListener("transitionend", updateArrow);
+    window.addEventListener("resize", updateArrow);
+    return () => {
+      window.cancelAnimationFrame(raf);
+      ro?.disconnect();
+      rowEl?.removeEventListener("transitionend", updateArrow);
+      window.removeEventListener("resize", updateArrow);
+    };
+  }, [showTutorialCircle, tutorialStage, equation, eqScale, showTileColors]);
+
+  // Anchor the equation's vertical centre at 50vh (the SOLVED sign's centre).
+  // Recomputed whenever the equation box or the space above it changes.
+  useLayoutEffect(() => {
+    const recalc = () => {
+      const eqEl = eqContainerRef.current;
+      const mainEl = mainRef.current;
+      if (!eqEl || !mainEl) return;
+      const eqH = eqEl.getBoundingClientRect().height;
+      const padTop = parseFloat(getComputedStyle(mainEl).paddingTop) || 0;
+      const contentTop =
+        mainEl.getBoundingClientRect().top + window.scrollY + padTop;
+      const targetTop = window.innerHeight / 2 - eqH / 2;
+      const offset = Math.max(0, targetTop - contentTop);
+      setEqOffset(offset);
+      const topEl = topAreaRef.current;
+      if (topEl) {
+        // Counter sits 32px above the equation and is ~24px tall; hide it
+        // rather than let it overlap the restriction notice on short screens.
+        const counterTop = contentTop + offset - 32 - 24;
+        const topBottom = topEl.getBoundingClientRect().bottom + window.scrollY;
+        setCounterClear(showSolvedBanner || counterTop >= topBottom + 4);
+      }
+    };
+    recalc();
+    let raf = 0;
+    if (!eqOffsetReady) {
+      raf = window.requestAnimationFrame(() => setEqOffsetReady(true));
+    }
+    window.addEventListener("resize", recalc);
+    return () => {
+      if (raf) window.cancelAnimationFrame(raf);
+      window.removeEventListener("resize", recalc);
+    };
+  }, [
+    displayedEquation,
+    eqScale,
+    mode,
+    customInitial,
+    warning,
+    showSolvedBanner,
+    eqOffsetReady,
+  ]);
+
+  useLayoutEffect(() => {
+    if (mode === "custom" && customInitial === null) return;
+    const recalc = () => {
+      const container = eqContainerRef.current;
+      const row = eqRowRef.current;
+      if (!container || !row) return;
+      const avail = container.clientWidth - 16;
+      const natural = row.scrollWidth;
+      if (natural > 0 && avail > 0 && natural > avail) {
+        setEqScale(Math.max(0.32, avail / natural));
+      } else {
+        setEqScale(1);
+      }
+    };
+    recalc();
+    window.addEventListener("resize", recalc);
+    return () => window.removeEventListener("resize", recalc);
+  }, [displayedEquation, mode, customInitial, showTileColors]);
+
+  return (
+    <div
+      className={`flex w-full select-none flex-col items-center justify-between bg-[#F9EFE3] px-4 text-[#303030] sm:px-8 ${
+        mode === "chat"
+          ? "h-screen overflow-hidden pt-6 pb-4"
+          : "min-h-screen py-6"
+      }`}
+    >
+      {/* Top header + status slot */}
+      <div
+        ref={topAreaRef}
+        className="relative z-[2] flex w-full max-w-5xl flex-col items-center gap-3"
+      >
+        <header className="flex w-full flex-wrap items-center justify-between gap-x-6 gap-y-2 bg-[#F9EFE3]">
+          <div className="flex flex-wrap items-center gap-5">
+            <button
+              type="button"
+              disabled={swapping}
+              onClick={() => switchMode("levels")}
+              className={`cursor-pointer py-1.5 text-sm font-bold text-[#303030] disabled:cursor-not-allowed disabled:opacity-50 ${
+                mode === "levels"
+                  ? "underline decoration-2 underline-offset-4"
+                  : "opacity-70 hover:opacity-100"
+              }`}
+            >
+              Levels
+            </button>
+            <button
+              type="button"
+              disabled={swapping}
+              onClick={() => switchMode("custom")}
+              className={`cursor-pointer py-1.5 text-sm font-bold text-[#303030] disabled:cursor-not-allowed disabled:opacity-50 ${
+                mode === "custom"
+                  ? "underline decoration-2 underline-offset-4"
+                  : "opacity-70 hover:opacity-100"
+              }`}
+            >
+              Write your own equation
+            </button>
+            <button
+              type="button"
+              disabled={swapping}
+              onClick={() => switchMode("tutorial")}
+              className={`cursor-pointer py-1.5 text-sm font-bold text-[#303030] disabled:cursor-not-allowed disabled:opacity-50 ${
+                mode === "tutorial"
+                  ? "underline decoration-2 underline-offset-4"
+                  : "opacity-70 hover:opacity-100"
+              }`}
+            >
+              Tutorial
+            </button>
+            <button
+              type="button"
+              disabled={swapping}
+              onClick={() => switchMode("chat")}
+              className={`cursor-pointer py-1.5 text-sm font-bold text-[#303030] disabled:cursor-not-allowed disabled:opacity-50 ${
+                mode === "chat"
+                  ? "underline decoration-2 underline-offset-4"
+                  : "opacity-70 hover:opacity-100"
+              }`}
+            >
+              Chat
+            </button>
+          </div>
+
+          {mode !== "chat" && (
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                disabled={history.length === 0 || swapping}
+                onClick={handleUndo}
+                className="cursor-pointer bg-transparent px-3 py-2 text-sm font-bold text-[#303030] transition-transform duration-150 ease-in hover:scale-105 disabled:cursor-not-allowed disabled:opacity-35 disabled:hover:scale-100"
+              >
+                Undo
+              </button>
+              <button
+                type="button"
+                disabled={swapping}
+                onClick={handleReset}
+                className="cursor-pointer bg-transparent px-3 py-2 text-sm font-bold text-[#303030] transition-transform duration-150 ease-in hover:scale-105 disabled:cursor-not-allowed disabled:opacity-35 disabled:hover:scale-100"
+              >
+                Reset
+              </button>
+              <button
+                type="button"
+                disabled={swapping}
+                onClick={() => setMuted((m) => !m)}
+                aria-pressed={muted}
+                className="cursor-pointer bg-transparent px-3 py-2 text-sm font-bold text-[#303030] transition-transform duration-150 ease-in hover:scale-105 disabled:cursor-not-allowed disabled:opacity-35 disabled:hover:scale-100"
+              >
+                {muted ? "Unmute" : "Mute"}
+              </button>
+              <button
+                type="button"
+                disabled={swapping}
+                onClick={() => setShowTileColors((c) => !c)}
+                aria-pressed={!showTileColors}
+                aria-label={
+                  showTileColors ? "Hide tile colours" : "Show tile colours"
+                }
+                title={
+                  showTileColors ? "Hide tile colours" : "Show tile colours"
+                }
+                className={`cursor-pointer bg-transparent p-2 text-[#303030] transition-all duration-150 ease-in hover:scale-105 disabled:cursor-not-allowed disabled:opacity-35 disabled:hover:scale-100 ${
+                  showTileColors ? "opacity-100" : "opacity-45"
+                }`}
+              >
+                <svg
+                  aria-hidden="true"
+                  width="18"
+                  height="18"
+                  viewBox="0 0 24 24"
+                  fill={showTileColors ? "currentColor" : "none"}
+                  stroke="currentColor"
+                  strokeWidth="2.25"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                >
+                  <rect x="4" y="4" width="16" height="16" rx="4" />
+                  {!showTileColors && <path d="M4 20 20 4" />}
+                </svg>
+              </button>
+            </div>
+          )}
+        </header>
+
+        {mode !== "chat" && (
+          <div className="flex min-h-10 flex-wrap items-center justify-center gap-3">
+            {equation.restrictions.map((r) => (
+              <span
+                key={r}
+                className="rounded-xl bg-[#303030] px-3.5 py-2.5 text-xl font-bold text-[#F9EFE3]"
+              >
+                {r}
+              </span>
+            ))}
+            {activeWarning && (
+              <div className="rounded-xl bg-[#FF8B7B] px-4 py-2 text-sm font-bold text-[#303030]">
+                {activeWarning}
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+
+      {/* Center of attention: chat OR input screen OR live equation */}
+      {mode === "chat" ? (
+        <main className="relative z-[2] flex min-h-0 w-full max-w-5xl flex-1 flex-col overflow-hidden pt-2">
+          <ChatCustomLayout
+            messages={chatMessages}
+            onSend={handleChatSend}
+            assistantAvatar={<PixelCat className="h-9 w-11" />}
+            emptyTitle="Chat"
+            emptySubtitle="Send a message to test the chat."
+          />
+        </main>
+      ) : mode === "custom" && customInitial === null ? (
+        <main className="flex w-full max-w-xl flex-col items-center justify-center gap-5 py-6">
+          <div className="text-4xl font-bold text-[#303030]">
+            LET'S GET INTO IT
+          </div>
+          <MathLiveInput
+            value={customLatex}
+            onChange={(nextLatex) => {
+              setCustomLatex(nextLatex);
+              if (customError) setCustomError(null);
+            }}
+            onSubmit={handleStartCustom}
+          />
+          {customError && (
+            <div className="rounded-xl bg-[#FF8B7B] px-4 py-2 text-center text-sm font-bold text-[#303030]">
+              {customError}
+            </div>
+          )}
+
+          <button
+            type="button"
+            onClick={handleStartCustom}
+            className="cursor-pointer rounded-xl bg-[#303030] px-8 py-3 text-base font-extrabold text-[#F9EFE3] transition-transform duration-150 ease-in hover:scale-105"
+          >
+            Start
+          </button>
+        </main>
+      ) : (
+        <main
+          ref={mainRef}
+          className="relative z-[2] flex w-full max-w-5xl flex-1 flex-col items-center justify-start py-6"
+        >
+          <div
+            className={`relative w-full ${
+              eqOffsetReady
+                ? "transition-[margin-top] duration-200"
+                : "invisible"
+            }`}
+            style={{ marginTop: eqOffset }}
+          >
+            {!showSolvedBanner && counterClear && (
+              <div
+                ref={counterRef}
+                className={`pointer-events-none absolute bottom-full left-1/2 z-10 mb-8 flex -translate-x-1/2 items-center gap-4 whitespace-nowrap text-sm font-bold text-[#303030] transition-all duration-150 ${
+                  swapping ? "invisible opacity-0" : "opacity-100"
+                }`}
+              >
+                <span>Moves: {stats.moves}</span>
+                {stats.bestCombo >= 2 && (
+                  <span>Best combo: x{stats.bestCombo}</span>
+                )}
+              </div>
+            )}
+            <div
+              ref={eqContainerRef}
+              className={`flex w-full items-center justify-center rounded-3xl px-2 py-4 transition-all duration-200 ${
+                swapping ? "overflow-visible" : "overflow-hidden"
+              } ${isIllegalHover ? "ring-4 ring-inset ring-[#FF8B7B]" : ""}`}
+            >
+              <div
+                ref={eqRowRef}
+                style={
+                  {
+                    transform: `scale(${eqScale})`,
+                    transformOrigin: "center center",
+                    "--swap-dx": `${swapVars.dx}px`,
+                    "--swap-dy": `${swapVars.dy}px`,
+                  } as React.CSSProperties
+                }
+                className="inline-flex flex-nowrap items-center justify-center gap-4 whitespace-nowrap transition-transform duration-150 sm:gap-8"
+              >
+                <div
+                  ref={leftSideRef}
+                  className={swapping ? "anim-swap-over" : ""}
+                >
+                  {renderSide(displayedEquation.left, "left", existingIds)}
+                </div>
+
+                <div
+                  ref={equalsRef}
+                  className={`px-2 text-4xl font-black text-[#303030] sm:text-6xl ${
+                    swapping ? "anim-swap-eq" : ""
+                  }`}
+                >
+                  =
+                </div>
+
+                <div
+                  ref={rightSideRef}
+                  className={swapping ? "anim-swap-under" : ""}
+                >
+                  {renderSide(displayedEquation.right, "right", existingIds)}
+                </div>
+              </div>
+            </div>
+            {tutorialArrow && (
+              <svg
+                aria-hidden="true"
+                className="pointer-events-none absolute inset-0 z-[20] h-full w-full overflow-visible"
+              >
+                <path
+                  d={tutorialArrow.d}
+                  fill="none"
+                  stroke="#FF8B7B"
+                  strokeWidth="5"
+                  strokeLinecap="round"
+                  strokeDasharray="10 8"
+                  className="anim-tutorial-arrow"
+                />
+                <path
+                  d={tutorialArrow.headPoints}
+                  fill="none"
+                  stroke="#FF8B7B"
+                  strokeWidth="5"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                />
+              </svg>
+            )}
+          </div>
+
+          <div className="mt-8 flex items-center justify-center gap-4">
+            <button
+              type="button"
+              onClick={handleSwapSides}
+              disabled={
+                drag?.isDragging || fusing !== null || swapping || fusionPending
+              }
+              aria-label="Swap sides"
+              title="Swap sides"
+              className="relative cursor-pointer bg-transparent p-3 text-[#303030] transition-all duration-150 ease-in hover:scale-105 disabled:cursor-not-allowed disabled:opacity-35 disabled:hover:scale-100"
+              style={{
+                opacity: swapping ? 0 : undefined,
+                visibility: swapping ? "hidden" : undefined,
+              }}
+            >
+              <svg
+                aria-hidden="true"
+                width="24"
+                height="24"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="2.25"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              >
+                <path d="M8 3 4 7l4 4" />
+                <path d="M4 7h16" />
+                <path d="m16 21 4-4-4-4" />
+                <path d="M20 17H4" />
+              </svg>
+              {tutorialTargets.has("__swap__") && <TutorialCircle />}
+            </button>
+
+            <button
+              type="button"
+              onClick={handleNegateSides}
+              disabled={
+                drag?.isDragging || fusing !== null || swapping || fusionPending
+              }
+              aria-label="Multiply both sides by -1"
+              title="Multiply both sides by −1"
+              className="relative cursor-pointer bg-transparent p-3 text-lg font-black text-[#303030] transition-all duration-150 ease-in hover:scale-105 disabled:cursor-not-allowed disabled:opacity-35 disabled:hover:scale-100"
+              style={{
+                opacity: swapping ? 0 : undefined,
+                visibility: swapping ? "hidden" : undefined,
+              }}
+            >
+              ×(−1)
+              {tutorialTargets.has("__negate__") && <TutorialCircle />}
+            </button>
+          </div>
+
+          {mode === "tutorial" && tutorialStage && (
+            <div className="mt-5 flex max-w-lg items-end gap-3 px-2">
+              <PixelCat className="h-16 w-20 shrink-0 sm:h-20 sm:w-24" />
+              <div className="flex flex-1 flex-col gap-2 rounded-2xl border-2 border-[#303030] bg-[#FFF8F0] px-4 py-3 text-[#303030]">
+                <p className="text-sm font-bold leading-snug sm:text-base">
+                  {tutorialStage.text}
+                </p>
+                <div className="flex items-center justify-between gap-3">
+                  <span className="text-xs font-bold text-[#303030]/60">
+                    Damian
+                  </span>
+                  {tutorialFusionIntro === "showing" ? (
+                    <button
+                      type="button"
+                      onClick={() => setTutorialFusionIntro("dismissed")}
+                      className="cursor-pointer rounded-xl bg-[#303030] px-3 py-1 text-xs font-bold text-[#F9EFE3] transition-transform duration-150 hover:scale-105"
+                    >
+                      Got it
+                    </button>
+                  ) : tutorialStage.targetIds.length > 0 ? (
+                    <span className="rounded-lg bg-[#FBB04C] px-2.5 py-0.5 text-xs font-extrabold text-[#303030]">
+                      Your turn!
+                    </span>
+                  ) : null}
+                </div>
+              </div>
+            </div>
+          )}
+
+          {showSolvedBanner && solvedResult && (
+            <div
+              className={`mt-8 flex flex-col items-center justify-center gap-4 rounded-2xl px-6 py-4 text-[#303030] transition-all duration-150 ${
+                swapping ? "invisible opacity-0" : "opacity-100"
+              }`}
+            >
+              {solvedResult.xSide === "left" && !solvedResult.negativeX ? (
+                <span className="flex items-center gap-2 text-xl font-extrabold sm:text-2xl">
+                  <span>Solved:</span>
+                  <MathTex
+                    tex={`x = ${fracToTex(solvedResult.value, false)}`}
+                  />
+                </span>
+              ) : solvedResult.negativeX && solvedResult.xSide === "right" ? (
+                <div className="flex flex-col items-center text-center">
+                  <span className="text-base font-extrabold sm:text-lg">
+                    Correct... but it's backwards and negative.
+                  </span>
+                  <span className="text-xs font-semibold opacity-80 sm:text-sm">
+                    "By an unwritten rule, x likes to go first. It's much
+                    cleaner when the whole equation is positive. Try ×(−1) and
+                    Swap!"
+                  </span>
+                </div>
+              ) : solvedResult.negativeX ? (
+                <div className="flex flex-col items-center text-center">
+                  <span className="text-base font-extrabold sm:text-lg">
+                    Correct... but you left x negative.
+                  </span>
+                  <span className="text-xs font-semibold opacity-80 sm:text-sm">
+                    "By an unwritten rule, it's much cleaner if the whole
+                    equation is positive rather than solving for −x. Try the
+                    ×(−1) button!"
+                  </span>
+                </div>
+              ) : (
+                <div className="flex flex-col items-center text-center">
+                  <span className="text-base font-extrabold sm:text-lg">
+                    Correct... but you have not solved the equation in the
+                    "correct" order.
+                  </span>
+                  <span className="flex flex-wrap items-center justify-center gap-1 text-xs font-semibold opacity-80 sm:text-sm">
+                    <span>"We know that</span>
+                    <MathTex
+                      tex={`${fracToTex(solvedResult.value, false)} = x`}
+                    />
+                    <span>. Yet, by an unwritten rule, x likes to go first."</span>
+                  </span>
+                </div>
+              )}
+              <div className="text-center text-sm font-bold">
+                Solved in {stats.moves} {stats.moves === 1 ? "move" : "moves"}
+                {stats.bestCombo >= 2 && ` · Best combo: x${stats.bestCombo}`}
+              </div>
+              {mode === "tutorial" ? (
+                <button
+                  type="button"
+                  onClick={() => switchMode("levels")}
+                  className="cursor-pointer rounded-xl bg-[#303030] px-4 py-2 text-sm font-bold text-[#F9EFE3] transition-transform duration-200 hover:scale-110"
+                >
+                  Start Levels
+                </button>
+              ) : mode === "custom" ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    pendingMoveRef.current = false;
+                    clearPendingFusion();
+                    setStats(statsReset());
+                    setComboMult(0);
+                    setCustomInitial(null);
+                    setHistory([]);
+                    setWarning(null);
+                    setFusing(null);
+                  }}
+                  className="cursor-pointer rounded-xl bg-[#303030] px-4 py-2 text-sm font-bold text-[#F9EFE3] transition-transform duration-200 hover:scale-110"
+                >
+                  New Equation
+                </button>
+              ) : levelIdx < LEVELS.length - 1 ? (
+                <button
+                  type="button"
+                  onClick={() => selectLevel(levelIdx + 1)}
+                  className="cursor-pointer rounded-xl bg-[#303030] px-4 py-2 text-sm font-bold text-[#F9EFE3] transition-transform duration-200 hover:scale-110"
+                >
+                  Next Level
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => selectLevel(0)}
+                  className="cursor-pointer rounded-xl bg-[#303030] px-4 py-2 text-sm font-bold text-[#F9EFE3]"
+                >
+                  Play Again
+                </button>
+              )}
+            </div>
+          )}
+        </main>
+      )}
+
+      {/* SOLVED backdrop behind the equation */}
+      {showSolvedBanner &&
+        solvedResult &&
+        createPortal(
+          <div className="pointer-events-none fixed inset-0 z-[1] flex items-center justify-center">
+            <span
+              className="anim-solved-bg block font-black tracking-tight text-[#303030]"
+              style={{ fontSize: "min(21vw, 42vh)", lineHeight: 1 }}
+            >
+              {solvedResult.xSide === "left" && !solvedResult.negativeX
+                ? "SOLVED"
+                : "SOLVED?"}
+            </span>
+          </div>,
+          document.body,
+        )}
+
+      {/* Combo multiplier badge, portalled outside the equation so nothing clips it */}
+      {comboMult >= 2 &&
+        comboPos &&
+        createPortal(
+          <div
+            className="pointer-events-none fixed z-[100]"
+            style={{
+              left: comboPos.x,
+              top: comboPos.y,
+              transform: "translateX(-50%)",
+            }}
+          >
+            <span className="anim-combo-x2 block text-center text-2xl font-black text-[#303030] sm:text-3xl">
+              x{comboMult}
+            </span>
+          </div>,
+          document.body,
+        )}
+
+      {/* Floating clone of the dragged tile (hidden while the preview has placed it) */}
+      {drag?.isDragging && (
+        <div
+          className="pointer-events-none fixed left-0 top-0 z-50"
+          style={{
+            transform: `translate(${drag.x}px, ${drag.y}px) translate(-50%, -55%)`,
+          }}
+        >
+          <div
+            className={`transition-opacity duration-100 ${
+              ghostVisible ? "opacity-90" : "opacity-0"
+            }`}
+            dangerouslySetInnerHTML={{ __html: drag.ghostHtml }}
+          />
+        </div>
+      )}
+
+      {/* Centered level buttons (hidden in Write your own equation / Chat mode) */}
+      {mode !== "chat" && (
+        <footer className="relative z-[2] flex min-h-9 items-center justify-center">
+          {mode === "levels" && (
+            <div className="flex items-center gap-1.5">
+              {LEVELS.map((lvl, idx) => (
+                <button
+                  key={lvl.id}
+                  type="button"
+                  disabled={swapping}
+                  onClick={() => selectLevel(idx)}
+                  className={`h-9 w-9 cursor-pointer rounded-xl text-sm font-extrabold transition disabled:cursor-not-allowed disabled:opacity-40 ${
+                    idx === levelIdx
+                      ? "bg-[#303030] text-[#F9EFE3]"
+                      : "bg-[#FBB04C] text-[#303030] opacity-75 hover:opacity-100"
+                  }`}
+                >
+                  {lvl.id}
+                </button>
+              ))}
+            </div>
+          )}
+        </footer>
+      )}
+    </div>
+  );
+}

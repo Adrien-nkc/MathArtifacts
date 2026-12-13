@@ -1,0 +1,233 @@
+@import "tailwindcss";
+@import "mafs/core.css";
+@import "mafs/font.css";
+@import "katex/dist/katex.min.css";
+
+@layer base {
+  :root {
+    color-scheme: dark;
+  }
+
+  body {
+    background-color: #191919;
+    color: #efefef;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+}
+
+.MafsView {
+  --mafs-bg: #191919;
+  --mafs-fg: #efefef;
+  --mafs-origin-color: rgba(255, 255, 255, 0.22);
+  --mafs-line-color: rgba(255, 255, 255, 0.06);
+  --grid-line-subdivision-color: rgba(255, 255, 255, 0.03);
+  --mafs-blue: #185fa5;
+  --mafs-red: #993c1d;
+  --mafs-green: #0f6e56;
+}
+
+/* --- Equation Game 5-Stage Fusion Choreography (1.38s) --- */
+
+@keyframes fuse-left {
+  0% { transform: translate(0, 0) scale(1); background-color: #7482c4; }
+  4% { transform: translate(-2px, 1px) scale(1); }
+  8% { transform: translate(2px, -1px) scale(1); }
+  12% { transform: translate(-2px, -1px) scale(1); }
+  16% { transform: translate(2px, 1px) scale(1); animation-timing-function: cubic-bezier(0.7, 0, 0.95, 0.4); }
+  72% { transform: translate(28px, 0) scaleX(1.13) scaleY(0.92); background-color: #7482c4; }
+  80% { transform: translate(32px, 0) scale(0.86); background-color: #f9efe3; }
+  90% { transform: translate(32px, 0) scale(0.82); background-color: #7482c4; opacity: 1; }
+  100% { transform: translate(32px, 0) scale(0.6); opacity: 0; }
+}
+
+@keyframes fuse-right {
+  0% { transform: translate(0, 0) scale(1); background-color: #7482c4; }
+  4% { transform: translate(2px, -1px) scale(1); }
+  8% { transform: translate(-2px, 1px) scale(1); }
+  12% { transform: translate(2px, 1px) scale(1); }
+  16% { transform: translate(-2px, -1px) scale(1); animation-timing-function: cubic-bezier(0.7, 0, 0.95, 0.4); }
+  72% { transform: translate(-28px, 0) scaleX(1.13) scaleY(0.92); background-color: #7482c4; }
+  80% { transform: translate(-32px, 0) scale(0.86); background-color: #f9efe3; }
+  90% { transform: translate(-32px, 0) scale(0.82); background-color: #7482c4; opacity: 1; }
+  100% { transform: translate(-32px, 0) scale(0.6); opacity: 0; }
+}
+
+@keyframes fuse-down {
+  0% { transform: translate(0, 0) scale(1); background-color: #7482c4; }
+  4% { transform: translate(-1px, -2px) scale(1); }
+  8% { transform: translate(1px, 2px) scale(1); }
+  12% { transform: translate(-1px, 1px) scale(1); }
+  16% { transform: translate(1px, -1px) scale(1); animation-timing-function: cubic-bezier(0.7, 0, 0.95, 0.4); }
+  72% { transform: translate(0, 22px) scaleY(1.13) scaleX(0.92); background-color: #7482c4; }
+  80% { transform: translate(0, 26px) scale(0.86); background-color: #f9efe3; }
+  90% { transform: translate(0, 26px) scale(0.82); background-color: #7482c4; opacity: 1; }
+  100% { transform: translate(0, 26px) scale(0.6); opacity: 0; }
+}
+
+@keyframes fuse-up {
+  0% { transform: translate(0, 0) scale(1); background-color: #7482c4; }
+  4% { transform: translate(1px, 2px) scale(1); }
+  8% { transform: translate(-1px, -2px) scale(1); }
+  12% { transform: translate(1px, -1px) scale(1); }
+  16% { transform: translate(-1px, 1px) scale(1); animation-timing-function: cubic-bezier(0.7, 0, 0.95, 0.4); }
+  72% { transform: translate(0, -22px) scaleY(1.13) scaleX(0.92); background-color: #7482c4; }
+  80% { transform: translate(0, -26px) scale(0.86); background-color: #f9efe3; }
+  90% { transform: translate(0, -26px) scale(0.82); background-color: #7482c4; opacity: 1; }
+  100% { transform: translate(0, -26px) scale(0.6); opacity: 0; }
+}
+
+@keyframes fuse-ring {
+  0%, 76% { transform: translate(-50%, -50%) scale(0.3); opacity: 0; }
+  80% { opacity: 0.95; }
+  100% { transform: translate(-50%, -50%) scale(1.65); opacity: 0; }
+}
+
+@keyframes fuse-particle {
+  0%, 76% { transform: translate(-50%, -50%) translate(0, 0) scale(0.4); opacity: 0; }
+  80% { opacity: 1; }
+  100% { transform: translate(-50%, -50%) translate(var(--px), var(--py)) scale(0.15); opacity: 0; }
+}
+
+@keyframes fuse-reveal {
+  0% { transform: scale(1.15); background-color: #7482c4; }
+  55% { transform: scale(0.96); }
+  100% { transform: scale(1); }
+}
+
+@keyframes fuse-fade {
+  0% { opacity: 1; }
+  100% { opacity: 0.25; }
+}
+
+@keyframes fuse-fade-in {
+  0% { opacity: 0.3; }
+  100% { opacity: 1; }
+}
+
+.anim-fuse-left { animation: fuse-left 1.38s forwards; }
+.anim-fuse-right { animation: fuse-right 1.38s forwards; }
+.anim-fuse-down { animation: fuse-down 1.38s forwards; }
+.anim-fuse-up { animation: fuse-up 1.38s forwards; }
+.anim-fuse-ring { animation: fuse-ring 1.38s ease-out forwards; }
+.anim-fuse-particle { animation: fuse-particle 1.38s ease-out forwards; }
+.anim-fuse-reveal { animation: fuse-reveal 0.34s cubic-bezier(0.22, 1, 0.36, 1) forwards; }
+
+@keyframes combo-x2 {
+  0% { opacity: 0; transform: translateY(6px) scale(0.7); }
+  18% { opacity: 1; transform: translateY(0) scale(1.1); }
+  100% { opacity: 0; transform: translateY(-26px) scale(1); }
+}
+
+@keyframes combo-x2-fade {
+  0% { opacity: 0; }
+  15% { opacity: 1; }
+  100% { opacity: 0; }
+}
+
+.anim-combo-x2 { animation: combo-x2 1s ease-out forwards; }
+
+@keyframes solved-bg {
+  0% { opacity: 0; transform: scale(0.92); }
+  100% { opacity: 0.13; transform: scale(1); }
+}
+
+@keyframes solved-bg-fade {
+  0% { opacity: 0; }
+  100% { opacity: 0.13; }
+}
+
+.anim-solved-bg { animation: solved-bg 0.7s ease-out forwards; }
+
+@keyframes swap-arc-over {
+  0% { transform: translate(0, 0); }
+  25% { transform: translate(calc(var(--swap-dx) * 0.25), calc(var(--swap-dy) * -0.82)); }
+  50% { transform: translate(calc(var(--swap-dx) * 0.5), calc(var(--swap-dy) * -1)); }
+  75% { transform: translate(calc(var(--swap-dx) * 0.75), calc(var(--swap-dy) * -0.82)); }
+  100% { transform: translate(var(--swap-dx), 0); }
+}
+
+@keyframes swap-arc-under {
+  0% { transform: translate(0, 0); }
+  25% { transform: translate(calc(var(--swap-dx) * -0.25), calc(var(--swap-dy) * 0.82)); }
+  50% { transform: translate(calc(var(--swap-dx) * -0.5), calc(var(--swap-dy) * 1)); }
+  75% { transform: translate(calc(var(--swap-dx) * -0.75), calc(var(--swap-dy) * 0.82)); }
+  100% { transform: translate(calc(var(--swap-dx) * -1), 0); }
+}
+
+@keyframes swap-eq-pulse {
+  0%, 35% { transform: scale(1); }
+  50% { transform: scale(1.18); }
+  65%, 100% { transform: scale(1); }
+}
+
+.anim-swap-over { animation: swap-arc-over 0.8s cubic-bezier(0.45, 0, 0.55, 1) forwards; }
+.anim-swap-under { animation: swap-arc-under 0.8s cubic-bezier(0.45, 0, 0.55, 1) forwards; }
+.anim-swap-eq { animation: swap-eq-pulse 0.8s ease-in-out forwards; }
+
+@keyframes tutorial-arrow-flow {
+  0% { stroke-dashoffset: 36; }
+  100% { stroke-dashoffset: 0; }
+}
+
+.anim-tutorial-arrow { animation: tutorial-arrow-flow 1.1s linear infinite; }
+
+@media (prefers-reduced-motion: reduce) {
+  .anim-fuse-left,
+  .anim-fuse-right,
+  .anim-fuse-down,
+  .anim-fuse-up {
+    animation: fuse-fade 1.38s linear forwards;
+  }
+  .anim-fuse-ring,
+  .anim-fuse-particle {
+    display: none;
+  }
+  .anim-fuse-reveal {
+    animation: fuse-fade-in 0.25s ease-out forwards;
+  }
+  .anim-combo-x2 {
+    animation: combo-x2-fade 1s ease-out forwards;
+  }
+  .anim-solved-bg {
+    animation: solved-bg-fade 0.7s ease-out forwards;
+  }
+  .anim-swap-over,
+  .anim-swap-under {
+    animation: fuse-fade 0.8s ease-in-out forwards;
+  }
+  .anim-swap-eq {
+    animation: none;
+  }
+  .anim-tutorial-arrow {
+    animation: none;
+  }
+}
+
+math-field {
+  --caret-color: #303030;
+  --selection-background-color: rgba(48, 48, 48, 0.18);
+  --selection-color: #303030;
+  --contains-highlight-background-color: rgba(48, 48, 48, 0.1);
+  caret-color: #303030;
+  border: none;
+  outline: none;
+  padding: 0;
+  min-height: 0;
+  background: transparent;
+}
+
+math-field:focus,
+math-field:focus-within {
+  outline: none;
+}
+
+math-field::part(container) {
+  border: none;
+  padding: 0;
+  min-height: 0;
+}
+
+math-field::part(virtual-keyboard-toggle) {
+  display: none;
+}

@@ -1,0 +1,1004 @@
+function assertEqual<T>(actual: T, expected: T, msg = '') {
+  if (actual !== expected) {
+    throw new Error(`${msg ? `${msg}: ` : ''}expected ${JSON.stringify(expected)}, got ${JSON.stringify(actual)}`)
+  }
+}
+
+function assertOk(cond: boolean, msg: string) {
+  if (!cond) throw new Error(msg)
+}
+import {
+  applyFusion,
+  bracketFactor,
+  checkSolvedSide,
+  cloneState,
+  distributeDivisor,
+  eqF,
+  expandBracket,
+  findFusionCandidate,
+  frac,
+  guardSolutionPreserved,
+  isNegOneF,
+  isOneF,
+  locateTerm,
+  manualFusionCheck,
+  moveDivisorAcrossEquals,
+  moveMultiplierAcrossEquals,
+  moveTermAcrossEquals,
+  negateEquationSides,
+  parseLatexEquation,
+  solveLinearEquation,
+  swapEquationSides,
+  type EquationState,
+  type Term,
+} from './equationEngine.ts'
+import {
+  initialGameStats,
+  nextFusionMultiplier,
+  statsAfterFusion,
+  statsAfterMove,
+  statsAfterMoveWithoutFusion,
+  statsAfterUndo,
+  statsReset,
+} from './gameStats.ts'
+
+const TEST_LATEX = '5-\\frac{2(x-3)}{4}=\\frac{x}{3}-(x-1)'
+
+function formatTerm(t: Term, idx: number): string {
+  const plus = idx > 0 ? '+ ' : ''
+  if (t.kind === 'const') {
+    const s = t.value.n < 0 ? (idx > 0 ? '- ' : '-') : plus
+    const abs = t.value.d === 1 ? `${Math.abs(t.value.n)}` : `${Math.abs(t.value.n)}/${t.value.d}`
+    return `${s}${abs}`
+  }
+  if (t.kind === 'x') {
+    const s = t.coeff.n < 0 ? (idx > 0 ? '- ' : '-') : plus
+    const body =
+      isOneF(t.coeff) || isNegOneF(t.coeff)
+        ? 'x'
+        : t.coeff.d === 1
+          ? `${Math.abs(t.coeff.n)}x`
+          : `${Math.abs(t.coeff.n)}/${t.coeff.d}x`
+    return `${s}${body}`
+  }
+  if (t.kind === 'bracket') {
+    const bf = bracketFactor(t)
+    const inner = t.inner.map((it, i) => formatTerm(it, i)).join(' ')
+    if (isNegOneF(bf)) {
+      return `${idx > 0 ? '- ' : '-'}(${inner})`
+    }
+    if (isOneF(bf)) {
+      return `${plus}(${inner})`
+    }
+    const s = bf.n < 0 ? (idx > 0 ? '- ' : '-') : plus
+    const abs = bf.d === 1 ? `${Math.abs(bf.n)}` : `${Math.abs(bf.n)}/${bf.d}`
+    return `${s}${abs}(${inner})`
+  }
+  const numStr = t.num.map((nt, i) => formatTerm(nt, i)).join(' ')
+  const denStr = t.den.map((dt, i) => formatTerm(dt, i)).join(' ')
+  const fSign = t.sign ?? 1
+  const s = fSign === -1 ? (idx > 0 ? '- ' : '-') : plus
+  return `${s}${numStr}/${denStr}`
+}
+
+function formatEq(eq: EquationState): string {
+  const l = eq.left.terms.map((t, i) => formatTerm(t, i)).join(' ')
+  const r = eq.right.terms.map((t, i) => formatTerm(t, i)).join(' ')
+  return `${l} = ${r}`
+}
+
+function assertSolutionIsMinus33(eq: EquationState) {
+  const sol = solveLinearEquation(eq)
+  if (!sol) throw new Error('Equation must remain linear with a unique solution')
+  assertOk(eqF(sol, frac(-33)), `Expected solution x = -33, got ${sol.n}/${sol.d}`)
+}
+
+function loadFresh(): EquationState {
+  const parsed = parseLatexEquation(TEST_LATEX)
+  if (!parsed.ok) throw new Error('Test equation must parse')
+  return parsed.state
+}
+
+let passed = 0
+let failed = 0
+
+function runTest(name: string, fn: () => void) {
+  try {
+    fn()
+    console.log(`PASS: ${name}`)
+    passed += 1
+  } catch (err) {
+    console.error(`FAIL: ${name}`)
+    console.error(' ', err instanceof Error ? err.message : err)
+    failed += 1
+  }
+}
+
+// Test 1
+runTest('1. Load: shows exactly as typed, nothing fused', () => {
+  const eq = loadFresh()
+  assertEqual(formatEq(eq), '5 - 2(x - 3)/4 = x/3 - (x - 1)')
+  assertEqual(findFusionCandidate(eq), null)
+  assertSolutionIsMinus33(eq)
+})
+
+// Test 2
+runTest('2. Drag 4 right: blocked with exact message', () => {
+  const eq = loadFresh()
+  const frac4 = eq.left.terms[1]
+  assertEqual(frac4.kind, 'fraction')
+  const res = guardSolutionPreserved(eq, moveDivisorAcrossEquals(eq, 'left', frac4.id))
+  assertEqual(res.ok, false)
+  if (!res.ok) {
+    assertEqual(res.reason, 'Move the 5 first. 4 only divides the fraction.')
+  }
+})
+
+// Test 3
+runTest('3. Drag 3 left: blocked with -(x - 1) message', () => {
+  const eq = loadFresh()
+  const frac3 = eq.right.terms[0]
+  assertEqual(frac3.kind, 'fraction')
+  const res = guardSolutionPreserved(eq, moveDivisorAcrossEquals(eq, 'right', frac3.id))
+  assertEqual(res.ok, false)
+  if (!res.ok) {
+    assertEqual(res.reason, 'Move the -(x - 1) first. 3 only divides the fraction.')
+  }
+})
+
+// Test 4
+runTest('4. Drag -2(x-3)/4 right -> 5 = x/3 - (x - 1) + 2(x - 3)/4', () => {
+  const eq = loadFresh()
+  const frac4 = eq.left.terms[1]
+  const res = guardSolutionPreserved(eq, moveTermAcrossEquals(eq, 'left', frac4.id))
+  assertEqual(res.ok, true)
+  if (res.ok) {
+    assertEqual(formatEq(res.state), '5 = x/3 - (x - 1) + 2(x - 3)/4')
+    assertSolutionIsMinus33(res.state)
+  }
+})
+
+// Test 5
+runTest('5. Drag -(x-1) left -> 5 - 2(x - 3)/4 + (x - 1) = x/3', () => {
+  const eq = loadFresh()
+  const br = eq.right.terms[1]
+  const res = guardSolutionPreserved(eq, moveTermAcrossEquals(eq, 'right', br.id))
+  assertEqual(res.ok, true)
+  if (res.ok) {
+    assertEqual(formatEq(res.state), '5 - 2(x - 3)/4 + (x - 1) = x/3')
+    assertSolutionIsMinus33(res.state)
+  }
+})
+
+// Test 6
+runTest('6. Drag 5 right -> -2(x - 3)/4 = x/3 - (x - 1) - 5', () => {
+  const eq = loadFresh()
+  const five = eq.left.terms[0]
+  const res = guardSolutionPreserved(eq, moveTermAcrossEquals(eq, 'left', five.id))
+  assertEqual(res.ok, true)
+  if (res.ok) {
+    assertEqual(formatEq(res.state), '-2(x - 3)/4 = x/3 - (x - 1) - 5')
+    assertEqual(findFusionCandidate(res.state), null, 'Should not auto-fuse x/3 or 2(x-3)/4')
+    assertSolutionIsMinus33(res.state)
+  }
+})
+
+// Test 7
+runTest('7. After test 6, drag 4 right -> -2(x - 3) = 4(x/3 - (x - 1) - 5)', () => {
+  const eq = loadFresh()
+  const s1 = moveTermAcrossEquals(eq, 'left', eq.left.terms[0].id)
+  assertEqual(s1.ok, true)
+  if (!s1.ok) return
+  const frac4 = s1.state.left.terms[0]
+  const s2 = guardSolutionPreserved(s1.state, moveDivisorAcrossEquals(s1.state, 'left', frac4.id))
+  assertEqual(s2.ok, true)
+  if (s2.ok) {
+    assertEqual(formatEq(s2.state), '-2(x - 3) = 4(x/3 - (x - 1) - 5)')
+    assertSolutionIsMinus33(s2.state)
+  }
+})
+
+// Test 8
+runTest('8. Expand -(x-1) -> -x + 1', () => {
+  const eq = loadFresh()
+  const br = eq.right.terms[1]
+  const res = guardSolutionPreserved(eq, expandBracket(eq, 'right', br.id))
+  assertEqual(res.ok, true)
+  if (res.ok) {
+    assertEqual(formatEq(res.state), '5 - 2(x - 3)/4 = x/3 - x + 1')
+    assertSolutionIsMinus33(res.state)
+  }
+})
+
+// Test 9
+runTest('9. Full solve: ends at x = -33', () => {
+  let eq = loadFresh()
+  const step = (out: ReturnType<typeof moveTermAcrossEquals>) => {
+    const checked = guardSolutionPreserved(eq, out)
+    assertEqual(checked.ok, true, checked.ok ? '' : checked.reason)
+    if (checked.ok) {
+      eq = checked.state
+      assertSolutionIsMinus33(eq)
+    }
+  }
+  const fuseAll = () => {
+    let cand = findFusionCandidate(eq)
+    while (cand) {
+      const f = applyFusion(eq, cand)
+      assertEqual(f.ok, true)
+      if (f.ok) eq = f.state
+      cand = findFusionCandidate(eq)
+    }
+  }
+
+  // Move 5 right -> -2(x-3)/4 = x/3 - (x-1) - 5
+  step(moveTermAcrossEquals(eq, 'left', eq.left.terms[0].id))
+  // Move 4 right -> -2(x-3) = 4(x/3 - (x-1) - 5)
+  step(moveDivisorAcrossEquals(eq, 'left', eq.left.terms[0].id))
+  // Expand -2(x-3) -> -2x + 6
+  step(expandBracket(eq, 'left', eq.left.terms[0].id))
+  // Expand 4(...) -> 4x/3 - 4(x-1) - 20
+  step(expandBracket(eq, 'right', eq.right.terms[0].id))
+  // Distribute /3 on 4x/3 -> 4/3 x
+  step(distributeDivisor(eq, 'right', eq.right.terms[0].id))
+  // Expand -4(x-1) -> -4x + 4
+  step(expandBracket(eq, 'right', eq.right.terms[1].id))
+  fuseAll()
+  // Move x-term from right to left
+  const rx = eq.right.terms.find((t) => t.kind === 'x')!
+  step(moveTermAcrossEquals(eq, 'right', rx.id))
+  fuseAll()
+  // Move +6 from left to right
+  const lc = eq.left.terms.find((t) => t.kind === 'const')!
+  step(moveTermAcrossEquals(eq, 'left', lc.id))
+  fuseAll()
+  // Move coefficient (2/3) across to divide -22
+  step(moveMultiplierAcrossEquals(eq, 'left', eq.left.terms[0].id))
+  fuseAll()
+
+  const solved = checkSolvedSide(eq)
+  if (!solved) throw new Error(`Expected solved, got ${formatEq(eq)}`)
+  assertEqual(solved.xSide, 'left')
+  assertOk(eqF(solved.value, frac(-33)), 'Expected x = -33')
+})
+
+// Test 10
+runTest('10. Undo goes back one step; Reset restores typed equation', () => {
+  const initial = loadFresh()
+  const history: EquationState[] = []
+  let eq = cloneState(initial)
+
+  const res = moveTermAcrossEquals(eq, 'left', eq.left.terms[0].id)
+  assertEqual(res.ok, true)
+  if (res.ok) {
+    history.push(eq)
+    eq = res.state
+  }
+  assertEqual(formatEq(eq), '-2(x - 3)/4 = x/3 - (x - 1) - 5')
+
+  // Undo
+  eq = history.pop()!
+  assertEqual(formatEq(eq), formatEq(initial))
+
+  // Move again then Reset
+  const res2 = moveTermAcrossEquals(eq, 'right', eq.right.terms[1].id)
+  assertEqual(res2.ok, true)
+  if (res2.ok) eq = res2.state
+  eq = cloneState(initial)
+  assertEqual(formatEq(eq), '5 - 2(x - 3)/4 = x/3 - (x - 1)')
+})
+
+// Test 11: 12/(x - 1) = 4
+runTest('11. 12/(x - 1) = 4: accepted with x ≠ 1 and solves to 4 = x', () => {
+  const parsed = parseLatexEquation('\\frac{12}{x-1}=4')
+  assertEqual(parsed.ok, true)
+  if (!parsed.ok) return
+  let eq = parsed.state
+  assertEqual(eq.restrictions.join(','), 'x ≠ 1')
+
+  const fuseAll = () => {
+    let cand = findFusionCandidate(eq)
+    while (cand) {
+      const f = applyFusion(eq, cand)
+      assertEqual(f.ok, true)
+      if (f.ok) eq = f.state
+      cand = findFusionCandidate(eq)
+    }
+  }
+
+  // Move (x - 1) right -> 12 = 4(x - 1)
+  const s1 = guardSolutionPreserved(eq, moveDivisorAcrossEquals(eq, 'left', eq.left.terms[0].id))
+  assertEqual(s1.ok, true)
+  if (!s1.ok) return
+  eq = s1.state
+  assertEqual(eq.restrictions.join(','), 'x ≠ 1')
+
+  // Expand 4(x - 1) -> 12 = 4x - 4
+  const s2 = guardSolutionPreserved(eq, expandBracket(eq, 'right', eq.right.terms[0].id))
+  assertEqual(s2.ok, true)
+  if (!s2.ok) return
+  eq = s2.state
+
+  // Move -4 left -> 12 + 4 = 4x -> 16 = 4x
+  const rc = eq.right.terms.find((t) => t.kind === 'const')!
+  const s3 = guardSolutionPreserved(eq, moveTermAcrossEquals(eq, 'right', rc.id))
+  assertEqual(s3.ok, true)
+  if (!s3.ok) return
+  eq = s3.state
+  fuseAll()
+
+  // Move 4 left -> 16/4 = x -> 4 = x
+  const s4 = guardSolutionPreserved(eq, moveMultiplierAcrossEquals(eq, 'right', eq.right.terms[0].id))
+  assertEqual(s4.ok, true)
+  if (!s4.ok) return
+  eq = s4.state
+  fuseAll()
+
+  const solved = checkSolvedSide(eq)
+  if (!solved) throw new Error(`Expected solved, got ${formatEq(eq)}`)
+  assertEqual(solved.xSide, 'right')
+  assertOk(eqF(solved.value, frac(4)), 'Expected 4 = x')
+  assertEqual(eq.restrictions.join(','), 'x ≠ 1')
+})
+
+// Test 12: 12/(x - 1) + 2 = 6
+runTest('12. 12/(x - 1) + 2 = 6: accepted with x ≠ 1 and solves to 4 = x', () => {
+  const parsed = parseLatexEquation('12/(x-1)+2=6')
+  assertEqual(parsed.ok, true)
+  if (!parsed.ok) return
+  let eq = parsed.state
+  assertEqual(eq.restrictions.join(','), 'x ≠ 1')
+
+  const fuseAll = () => {
+    let cand = findFusionCandidate(eq)
+    while (cand) {
+      const f = applyFusion(eq, cand)
+      assertEqual(f.ok, true)
+      if (f.ok) eq = f.state
+      cand = findFusionCandidate(eq)
+    }
+  }
+
+  // Move +2 right -> 12/(x - 1) = 6 - 2 -> 4
+  const s1 = guardSolutionPreserved(eq, moveTermAcrossEquals(eq, 'left', eq.left.terms[1].id))
+  assertEqual(s1.ok, true)
+  if (!s1.ok) return
+  eq = s1.state
+  fuseAll()
+
+  // Move (x - 1) right -> 12 = 4(x - 1)
+  const s2 = guardSolutionPreserved(eq, moveDivisorAcrossEquals(eq, 'left', eq.left.terms[0].id))
+  assertEqual(s2.ok, true)
+  if (!s2.ok) return
+  eq = s2.state
+
+  // Expand 4(x - 1) -> 12 = 4x - 4
+  const s3 = guardSolutionPreserved(eq, expandBracket(eq, 'right', eq.right.terms[0].id))
+  assertEqual(s3.ok, true)
+  if (!s3.ok) return
+  eq = s3.state
+
+  // Move -4 left -> 16 = 4x
+  const rc = eq.right.terms.find((t) => t.kind === 'const')!
+  const s4 = guardSolutionPreserved(eq, moveTermAcrossEquals(eq, 'right', rc.id))
+  assertEqual(s4.ok, true)
+  if (!s4.ok) return
+  eq = s4.state
+  fuseAll()
+
+  // Move 4 left -> 4 = x
+  const s5 = guardSolutionPreserved(eq, moveMultiplierAcrossEquals(eq, 'right', eq.right.terms[0].id))
+  assertEqual(s5.ok, true)
+  if (!s5.ok) return
+  eq = s5.state
+  fuseAll()
+
+  const solved = checkSolvedSide(eq)
+  if (!solved) throw new Error(`Expected solved, got ${formatEq(eq)}`)
+  assertEqual(solved.xSide, 'right')
+  assertOk(eqF(solved.value, frac(4)), 'Expected 4 = x')
+  assertEqual(eq.restrictions.join(','), 'x ≠ 1')
+})
+
+// Test 13: x/(x - 1) = 1
+runTest('13. x/(x - 1) = 1: rejected (no solution)', () => {
+  const parsed = parseLatexEquation('\\frac{x}{x-1}=1')
+  assertEqual(parsed.ok, false)
+  if (!parsed.ok) {
+    assertOk(parsed.reason.toLowerCase().includes('no solution'), `Unexpected reason: ${parsed.reason}`)
+  }
+})
+
+// Test 14: 1/x = x
+runTest('14. 1/x = x: rejected (not linear)', () => {
+  const parsed = parseLatexEquation('\\frac{1}{x}=x')
+  assertEqual(parsed.ok, false)
+  if (!parsed.ok) {
+    assertOk(parsed.reason.toLowerCase().includes('not linear'), `Unexpected reason: ${parsed.reason}`)
+  }
+})
+
+// Test 15: Fractional & integer solved-state detection
+runTest('15. Solved-state detection for 3x=8, 3x=7, 2x=10, 4x=12', () => {
+  const cases = [
+    { latex: '3x=8', expected: frac(8, 3) },
+    { latex: '3x=7', expected: frac(7, 3) },
+    { latex: '2x=10', expected: frac(5) },
+    { latex: '4x=12', expected: frac(3) },
+  ]
+  for (const c of cases) {
+    const parsed = parseLatexEquation(c.latex)
+    assertEqual(parsed.ok, true, `Failed to parse ${c.latex}`)
+    if (!parsed.ok) continue
+    let eq = parsed.state
+    const moved = guardSolutionPreserved(
+      eq,
+      moveMultiplierAcrossEquals(eq, 'left', eq.left.terms[0].id),
+    )
+    assertEqual(moved.ok, true, `Failed to move coeff in ${c.latex}`)
+    if (!moved.ok) continue
+    eq = moved.state
+
+    let cand = findFusionCandidate(eq)
+    while (cand) {
+      const f = applyFusion(eq, cand)
+      assertEqual(f.ok, true)
+      if (f.ok) eq = f.state
+      cand = findFusionCandidate(eq)
+    }
+
+    const solved = checkSolvedSide(eq)
+    if (!solved) throw new Error(`Expected ${c.latex} to be solved, got ${formatEq(eq)}`)
+    assertEqual(solved.xSide, 'left')
+    assertOk(eqF(solved.value, c.expected), `Expected ${c.expected.n}/${c.expected.d}, got ${solved.value.n}/${solved.value.d}`)
+  }
+})
+
+// Test 15: move counter and fusion combo multipliers
+runTest('15. Move counter: legal moves count, fusions and swaps do not', () => {
+  let s = initialGameStats
+  assertEqual(s.moves, 0)
+  s = statsAfterMove(s)
+  s = statsAfterMove(s)
+  assertEqual(s.moves, 2, 'each legal move adds 1')
+  s = statsAfterFusion(s)
+  assertEqual(s.moves, 2, 'a fusion must not count as a move')
+})
+
+runTest('16. Combos: multiplier rises each consecutive fusion, no limit', () => {
+  let s = initialGameStats
+  assertEqual(nextFusionMultiplier(s), 1, 'first fusion is x1 (no badge)')
+  s = statsAfterFusion(s)
+  assertEqual(nextFusionMultiplier(s), 2)
+  s = statsAfterMove(s) // a move that fuses keeps the streak
+  s = statsAfterFusion(s)
+  assertEqual(s.streak, 2)
+  assertEqual(s.bestCombo, 2, 'x2 sets the best combo')
+  s = statsAfterFusion(s) // chained fusion straight after
+  assertEqual(s.streak, 3)
+  assertEqual(s.bestCombo, 3, 'x3 raises the best combo')
+  assertEqual(nextFusionMultiplier(s), 4, 'no limit on the multiplier')
+})
+
+runTest('17. Combos: move without fusion ends streak, keeps best', () => {
+  let s = initialGameStats
+  s = statsAfterFusion(s)
+  s = statsAfterMove(s)
+  s = statsAfterFusion(s) // x2
+  s = statsAfterMove(s)
+  s = statsAfterMoveWithoutFusion(s)
+  assertEqual(s.streak, 0, 'move without fusion ends the streak')
+  assertEqual(s.bestCombo, 2, 'best combo survives')
+  assertEqual(s.moves, 2, 'moves are unaffected')
+  assertEqual(nextFusionMultiplier(s), 1, 'next fusion starts at x1 again')
+})
+
+runTest('18. Undo restores previous moves and best, ends streak', () => {
+  let s = initialGameStats
+  s = statsAfterMove(s) // move 1 -> moves 1
+  const snapshot = s // history entry stores stats before the action
+  s = statsAfterFusion(s) // x1
+  s = statsAfterMove(s) // move 2 -> moves 2
+  s = statsAfterFusion(s) // x2 -> best 2
+  const undone = statsAfterUndo(snapshot)
+  assertEqual(undone.moves, 1, 'undo subtracts the move')
+  assertEqual(undone.bestCombo, 0, 'undo restores the previous best')
+  assertEqual(undone.streak, 0, 'undo ends the streak')
+})
+
+runTest('19. Reset clears moves, streak and best combo', () => {
+  let s = initialGameStats
+  s = statsAfterMove(s)
+  s = statsAfterFusion(s)
+  s = statsAfterMove(s)
+  s = statsAfterFusion(s)
+  const r = statsReset()
+  assertEqual(r.moves, 0)
+  assertEqual(r.streak, 0)
+  assertEqual(r.bestCombo, 0)
+})
+
+// Test 20: existing reduced fractions must not fuse or count toward combos
+runTest('20. Reduced fractions like 1/2 never become fusion candidates', () => {
+  const parsed = parseLatexEquation('x+\\frac{1}{2}=3')
+  assertEqual(parsed.ok, true)
+  if (!parsed.ok) return
+  assertEqual(findFusionCandidate(parsed.state), null)
+
+  const reducible = parseLatexEquation('x+\\frac{4}{2}=3')
+  assertEqual(reducible.ok, true)
+  if (!reducible.ok) return
+  const cand = findFusionCandidate(reducible.state)
+  assertOk(cand !== null && cand.type === 'fraction', '4/2 must still fuse')
+})
+
+// Test 21: the reported equation keeps its fractions untouched and solves to x = 2
+runTest('21. \\frac{\\frac{x}{2}-3(x-1)}{4}+\\frac{2x+5}{3}=x+\\frac{1}{2} solves to x = 2 with no stray fusion', () => {
+  const parsed = parseLatexEquation(
+    '\\frac{\\frac{x}{2}-3(x-1)}{4}+\\frac{2x+5}{3}=x+\\frac{1}{2}',
+  )
+  assertEqual(parsed.ok, true)
+  if (!parsed.ok) return
+  assertEqual(
+    findFusionCandidate(parsed.state),
+    null,
+    'the pre-existing 1/2 must not fuse by itself',
+  )
+
+  // Drag (2x + 5)/3 across the equals sign
+  const smallFrac = parsed.state.left.terms.find(
+    (t) =>
+      t.kind === 'fraction' &&
+      t.den.length === 1 &&
+      t.den[0].kind === 'const',
+  )!
+  const mv = guardSolutionPreserved(
+    parsed.state,
+    moveTermAcrossEquals(parsed.state, 'left', smallFrac.id),
+  )
+  assertEqual(mv.ok, true)
+  if (!mv.ok) return
+  assertEqual(
+    findFusionCandidate(mv.state),
+    null,
+    'moving another term must not wake the untouched 1/2',
+  )
+
+  const sol = solveLinearEquation(mv.state)
+  if (!sol) throw new Error('Equation must remain linear with a unique solution')
+  assertOk(eqF(sol, frac(2)), `Expected x = 2, got ${sol.n}/${sol.d}`)
+})
+
+// Test 22: expanding distributes one level only; number products fuse after the delay
+runTest('22. Expand 4(x + 1/2 - (2x+5)/3) keeps 4(2x+5)/3 grouped, then 4/2 fuses to 2', () => {
+  const parsed = parseLatexEquation('4(x + \\frac{1}{2} - \\frac{2x+5}{3})=1')
+  assertEqual(parsed.ok, true)
+  if (!parsed.ok) return
+  const br = parsed.state.left.terms.find((t) => t.kind === 'bracket')!
+  const res = guardSolutionPreserved(
+    parsed.state,
+    expandBracket(parsed.state, 'left', br.id),
+  )
+  assertEqual(res.ok, true)
+  if (!res.ok) return
+  assertEqual(
+    formatEq(res.state),
+    '4x + 4/2 - 4(2x + 5)/3 = 1',
+    'inner (2x + 5) must stay grouped, not flattened to 8x + 20',
+  )
+
+  // The product of two numbers fuses into a single term
+  const cand = findFusionCandidate(res.state)
+  assertOk(cand !== null && cand.type === 'fraction', '4/2 must be a fusion candidate')
+  const fused = applyFusion(res.state, cand!)
+  assertEqual(fused.ok, true)
+  if (fused.ok) {
+    assertEqual(formatEq(fused.state), '4x + 2 - 4(2x + 5)/3 = 1')
+  }
+})
+
+// Test 23: manual fusion on x = 2 + 5 — locate, validate, apply; swap keeps the pair unfused
+runTest('23. x = 2 + 5: manual fusion combines the numbers, swap never fuses', () => {
+  const parsed = parseLatexEquation('x = 2 + 5')
+  assertEqual(parsed.ok, true)
+  if (!parsed.ok) return
+  const eq = parsed.state
+  assertEqual(eq.right.terms.length, 2, 'typed equation must stay unfused')
+
+  // Swap only swaps sides — the pair remains a pending fusion candidate
+  const swapped = swapEquationSides(eq)
+  assertEqual(formatEq(swapped), '2 + 5 = x')
+  const candAfterSwap = findFusionCandidate(swapped)
+  assertOk(candAfterSwap !== null, 'swap must not fuse or remove the pair')
+
+  // Locate both numbers on the right side
+  const [n1, n2] = eq.right.terms
+  const loc1 = locateTerm(eq, n1.id)
+  const loc2 = locateTerm(eq, n2.id)
+  assertEqual(loc1?.role, 'top')
+  assertEqual(loc2?.role, 'top')
+  assertEqual(loc1?.side, 'right')
+
+  // Dragging either number onto the other is a valid pair fusion
+  const check = manualFusionCheck(eq, loc1!, loc2!)
+  assertEqual(check.ok, true)
+  if (!check.ok) return
+  assertEqual(check.candidate.type, 'pair')
+  const fused = applyFusion(eq, check.candidate)
+  assertEqual(fused.ok, true)
+  if (fused.ok) {
+    assertEqual(formatEq(fused.state), 'x = 7')
+  }
+})
+
+// Test 24: manual fusion validates like terms, rejects mismatches, fuses fraction num/den
+runTest('24. Manual fusion: 3x + 2x fuses, 2x onto 5 rejected, 8/2 fuses', () => {
+  const parsed = parseLatexEquation('3x + 2x = 8/2')
+  assertEqual(parsed.ok, true)
+  if (!parsed.ok) return
+  const eq = parsed.state
+
+  // x + x like terms
+  const xs = eq.left.terms.filter((t) => t.kind === 'x')
+  assertEqual(xs.length, 2)
+  const xCheck = manualFusionCheck(
+    eq,
+    locateTerm(eq, xs[0].id)!,
+    locateTerm(eq, xs[1].id)!,
+  )
+  assertEqual(xCheck.ok, true)
+  if (xCheck.ok) {
+    const fused = applyFusion(eq, xCheck.candidate)
+    assertEqual(fused.ok, true)
+    if (fused.ok) {
+      assertEqual(formatEq(fused.state), '5x = 8/2')
+    }
+  }
+
+  // const onto x is invalid
+  const fracTerm = eq.right.terms.find((t) => t.kind === 'fraction')!
+  const numLoc = locateTerm(eq, fracTerm.kind === 'fraction' ? fracTerm.num[0].id : '')!
+  const bad = manualFusionCheck(eq, locateTerm(eq, xs[0].id)!, numLoc)
+  // different sides -> rejected
+  assertEqual(bad.ok, false)
+
+  // Same-side const vs x: build 2x + 5 on the left by moving? Simpler: parse directly.
+  const parsed2 = parseLatexEquation('2x + 5 = 1')
+  assertEqual(parsed2.ok, true)
+  if (!parsed2.ok) return
+  const eq2 = parsed2.state
+  const xTerm = eq2.left.terms.find((t) => t.kind === 'x')!
+  const cTerm = eq2.left.terms.find((t) => t.kind === 'const')!
+  const mixed = manualFusionCheck(
+    eq2,
+    locateTerm(eq2, xTerm.id)!,
+    locateTerm(eq2, cTerm.id)!,
+  )
+  assertEqual(mixed.ok, false)
+  if (!mixed.ok) {
+    assertOk(mixed.reason.length > 0, 'invalid pair must give a reason')
+  }
+
+  // 8/2: numerator onto denominator fuses the fraction
+  const fr = eq.right.terms.find((t) => t.kind === 'fraction')!
+  assertEqual(fr.kind, 'fraction')
+  if (fr.kind !== 'fraction') return
+  const numId = fr.num[0].id
+  const denId = fr.den[0].id
+  const fracCheck = manualFusionCheck(
+    eq,
+    locateTerm(eq, numId)!,
+    locateTerm(eq, denId)!,
+  )
+  assertEqual(fracCheck.ok, true)
+  if (fracCheck.ok) {
+    assertEqual(fracCheck.candidate.type, 'fraction')
+    const fusedFrac = applyFusion(eq, fracCheck.candidate)
+    assertEqual(fusedFrac.ok, true)
+    if (fusedFrac.ok) {
+      assertEqual(formatEq(fusedFrac.state), '3x + 2x = 4')
+    }
+  }
+})
+
+// Test 25: dragging +2 onto 1 and 1 onto +2 must each fuse exactly once — no leftover term
+runTest('25. 5x - 4 = 2x + 1 + 2: manual fusion removes both originals, keeps x = 7/3', () => {
+  const parsed = parseLatexEquation('5x - 4 = 2x + 1 + 2')
+  assertEqual(parsed.ok, true)
+  if (!parsed.ok) return
+  const eq = parsed.state
+  const solBefore = solveLinearEquation(eq)
+  assertOk(solBefore !== null && eqF(solBefore, frac(7, 3)), 'expected x = 7/3')
+
+  const consts = eq.right.terms.filter((t) => t.kind === 'const')
+  assertEqual(consts.length, 2, 'right side must have two separate numbers')
+  const [one, two] = consts
+
+  // Same steps as a real drag: hover preview (validation only, no mutation),
+  // then drop applies the fusion candidate.
+  for (const [dragged, target] of [
+    [two, one], // drag +2 onto 1
+    [one, two], // drag 1 onto +2
+  ] as const) {
+    const before = formatEq(eq)
+    const check = manualFusionCheck(
+      eq,
+      locateTerm(eq, dragged.id)!,
+      locateTerm(eq, target.id)!,
+    )
+    assertEqual(check.ok, true, 'valid pair must be accepted')
+    if (!check.ok) continue
+    // The preview must not change the equation
+    assertEqual(formatEq(eq), before, 'preview must not mutate the equation')
+
+    const fused = applyFusion(eq, check.candidate)
+    assertEqual(fused.ok, true)
+    if (!fused.ok) continue
+    assertEqual(
+      formatEq(fused.state),
+      '5x - 4 = 2x + 3',
+      'both originals must be replaced by exactly one result',
+    )
+    const rightConsts = fused.state.right.terms.filter(
+      (t) => t.kind === 'const',
+    )
+    assertEqual(rightConsts.length, 1, 'no leftover number may remain')
+    const guarded = guardSolutionPreserved(eq, {
+      ok: true,
+      state: fused.state,
+    })
+    assertEqual(guarded.ok, true, 'fusion must preserve the solution')
+  }
+})
+
+runTest('26. Negative x (-8 = -x, -x = -8) counts as solved and negateEquationSides flips signs', () => {
+  const p1 = parseLatexEquation('-8 = -x')
+  assertEqual(p1.ok, true)
+  if (!p1.ok) return
+  const s1 = checkSolvedSide(p1.state)
+  assertOk(s1 !== null, 'Expected -8 = -x to be solved')
+  if (s1) {
+    assertEqual(s1.xSide, 'right')
+    assertEqual(s1.negativeX, true)
+    assertOk(eqF(s1.value, frac(8)), `Expected x = 8, got ${s1.value.n}/${s1.value.d}`)
+  }
+
+  const negated = negateEquationSides(p1.state)
+  const guarded = guardSolutionPreserved(p1.state, { ok: true, state: negated })
+  assertEqual(guarded.ok, true, 'negateEquationSides must preserve solution')
+  const s2 = checkSolvedSide(negated)
+  assertOk(s2 !== null, 'Expected 8 = x to be solved')
+  if (s2) {
+    assertEqual(s2.xSide, 'right')
+    assertEqual(s2.negativeX, false)
+    assertOk(eqF(s2.value, frac(8)), `Expected x = 8, got ${s2.value.n}/${s2.value.d}`)
+  }
+
+  const p2 = parseLatexEquation('-x = -8')
+  assertEqual(p2.ok, true)
+  if (!p2.ok) return
+  const s3 = checkSolvedSide(p2.state)
+  assertOk(s3 !== null, 'Expected -x = -8 to be solved')
+  if (s3) {
+    assertEqual(s3.xSide, 'left')
+    assertEqual(s3.negativeX, true)
+    assertOk(eqF(s3.value, frac(8)), `Expected x = 8, got ${s3.value.n}/${s3.value.d}`)
+  }
+})
+
+runTest('27. -2x = -13: move -2 right shows -13/-2, fuses to 13/2, then solves', () => {
+  const parsed = parseLatexEquation('-2x = -13')
+  assertEqual(parsed.ok, true)
+  if (!parsed.ok) return
+  const eq0 = parsed.state
+  const moved = guardSolutionPreserved(
+    eq0,
+    moveMultiplierAcrossEquals(eq0, 'left', eq0.left.terms[0].id),
+  )
+  assertEqual(moved.ok, true)
+  if (!moved.ok) return
+  assertEqual(formatEq(moved.state), 'x = -13/-2', 'must show -13/-2 before fusing')
+
+  const cand = findFusionCandidate(moved.state)
+  assertOk(cand !== null && cand.type === 'fraction', 'expected fraction fusion candidate for -13/-2')
+  if (!cand) return
+
+  const fused = applyFusion(moved.state, cand)
+  assertEqual(fused.ok, true)
+  if (!fused.ok) return
+  assertEqual(formatEq(fused.state), 'x = 13/2', 'must fuse -13/-2 to 13/2')
+  assertEqual(findFusionCandidate(fused.state), null, 'no further fusion after 13/2')
+
+  const solved = checkSolvedSide(fused.state)
+  assertOk(solved !== null, 'expected x = 13/2 to be solved')
+  if (solved) {
+    assertEqual(solved.xSide, 'left')
+    assertEqual(solved.negativeX, false)
+    assertOk(eqF(solved.value, frac(13, 2)), `Expected 13/2, got ${solved.value.n}/${solved.value.d}`)
+  }
+})
+
+// Test 28: dividing a zero side still shows 0/k first, then fuses to 0 = solved
+runTest('28. (25/13)x = 0: dragging 25/13 right shows x = 0/(25/13), then fuses to x = 0', () => {
+  const parsed = parseLatexEquation('25x/13 = 0')
+  assertEqual(parsed.ok, true)
+  if (!parsed.ok) return
+  const fracTerm = parsed.state.left.terms.find((t) => t.kind === 'fraction')!
+  const distributed = distributeDivisor(parsed.state, 'left', fracTerm.id)
+  assertEqual(distributed.ok, true)
+  if (!distributed.ok) return
+  const eq = distributed.state
+  const xt = eq.left.terms.find((t) => t.kind === 'x')!
+  assertOk(xt.kind === 'x' && eqF(xt.coeff, frac(25, 13)), 'expected (25/13)x')
+
+  const moved = guardSolutionPreserved(
+    eq,
+    moveMultiplierAcrossEquals(eq, 'left', xt.id),
+  )
+  assertEqual(moved.ok, true)
+  if (!moved.ok) return
+  const rhs = moved.state.right.terms[0]
+  assertEqual(rhs.kind, 'fraction', 'must show 0/(25/13) before fusing')
+  if (rhs.kind !== 'fraction') return
+  assertEqual(rhs.num.length, 1)
+  assertEqual(rhs.den.length, 1)
+
+  const cand = findFusionCandidate(moved.state)
+  assertOk(cand !== null && cand.type === 'fraction', '0/(25/13) must auto-fuse')
+  if (!cand) return
+  const fused = applyFusion(moved.state, cand)
+  assertEqual(fused.ok, true)
+  if (!fused.ok) return
+  assertEqual(formatEq(fused.state), 'x = 0')
+  const solved = checkSolvedSide(fused.state)
+  assertOk(solved !== null, 'expected x = 0 to be solved')
+  if (solved) assertOk(eqF(solved.value, frac(0)), 'expected x = 0')
+})
+
+// Test 29: (1/13)x -> x/13 is a manual-only fusion; never automatic
+runTest('29. (1/13)x = 2: coeff pill fuses onto x manually to x/13, never auto', () => {
+  const parsed = parseLatexEquation('x/13 = 2')
+  assertEqual(parsed.ok, true)
+  if (!parsed.ok) return
+  const fracTerm = parsed.state.left.terms.find((t) => t.kind === 'fraction')!
+  const distributed = distributeDivisor(parsed.state, 'left', fracTerm.id)
+  assertEqual(distributed.ok, true)
+  if (!distributed.ok) return
+  const eq = distributed.state
+  assertEqual(formatEq(eq), '1/13x = 2')
+  assertEqual(findFusionCandidate(eq), null, '(1/13)x must not fuse on its own')
+
+  const xt = eq.left.terms.find((t) => t.kind === 'x')!
+  const coeffLoc = { side: 'left' as const, role: 'coeff' as const, termId: xt.id }
+  const xLoc = locateTerm(eq, xt.id)!
+
+  // Dropping the coefficient on a different term is rejected
+  const other = locateTerm(eq, eq.right.terms[0].id)!
+  const bad = manualFusionCheck(eq, coeffLoc, other)
+  assertEqual(bad.ok, false)
+
+  const check = manualFusionCheck(eq, coeffLoc, xLoc)
+  assertEqual(check.ok, true)
+  if (!check.ok) return
+  assertEqual(check.candidate.type, 'coeffx')
+  const fused = applyFusion(eq, check.candidate)
+  assertEqual(fused.ok, true)
+  if (!fused.ok) return
+  assertEqual(formatEq(fused.state), 'x/13 = 2')
+  assertEqual(findFusionCandidate(fused.state), null, 'x/13 must not auto-fuse either')
+  const sol = solveLinearEquation(fused.state)
+  assertOk(sol !== null && eqF(sol, frac(26)), 'fusion must preserve x = 26')
+
+  // Whole-number coefficients have nothing to fold
+  const intParsed = parseLatexEquation('3x = 6')
+  assertEqual(intParsed.ok, true)
+  if (!intParsed.ok) return
+  const ixt = intParsed.state.left.terms.find((t) => t.kind === 'x')!
+  const intCheck = manualFusionCheck(
+    intParsed.state,
+    { side: 'left', role: 'coeff', termId: ixt.id },
+    locateTerm(intParsed.state, ixt.id)!,
+  )
+  assertEqual(intCheck.ok, false)
+})
+
+// Test 30: x/n fractions auto-fuse with lone x terms on the same side
+runTest('30. 2x = x/5 + 9: moving x/5 left fuses to (9/5)x = 9, solves to x = 5', () => {
+  const parsed = parseLatexEquation('2x = x/5 + 9')
+  assertEqual(parsed.ok, true)
+  if (!parsed.ok) return
+  const fracTerm = parsed.state.right.terms.find((t) => t.kind === 'fraction')!
+  const moved = guardSolutionPreserved(
+    parsed.state,
+    moveTermAcrossEquals(parsed.state, 'right', fracTerm.id),
+  )
+  assertEqual(moved.ok, true)
+  if (!moved.ok) return
+  assertEqual(formatEq(moved.state), '2x - x/5 = 9')
+
+  const cand = findFusionCandidate(moved.state)
+  assertOk(cand !== null && cand.type === 'xfrac', 'expected xfrac fusion candidate')
+  if (!cand) return
+  const fused = applyFusion(moved.state, cand)
+  assertEqual(fused.ok, true)
+  if (!fused.ok) return
+  assertEqual(formatEq(fused.state), '9/5x = 9')
+  const sol = solveLinearEquation(fused.state)
+  assertOk(sol !== null && eqF(sol, frac(5)), 'expected x = 5')
+
+  // Finish the solve: drag the 9/5 coefficient across =
+  const xt = fused.state.left.terms.find((t) => t.kind === 'x')!
+  const divided = guardSolutionPreserved(
+    fused.state,
+    moveMultiplierAcrossEquals(fused.state, 'left', xt.id),
+  )
+  assertEqual(divided.ok, true)
+  if (!divided.ok) return
+  let eq = divided.state
+  let c2 = findFusionCandidate(eq)
+  while (c2) {
+    const f = applyFusion(eq, c2)
+    assertEqual(f.ok, true)
+    if (f.ok) eq = f.state
+    c2 = findFusionCandidate(eq)
+  }
+  const solved = checkSolvedSide(eq)
+  assertOk(solved !== null, 'expected x = 5 to be solved')
+  if (solved) assertOk(eqF(solved.value, frac(5)), 'expected x = 5')
+})
+
+// Test 31: typed 2x - x/13 = 0 loads unfused, then fuses to (25/13)x = 0
+runTest('31. 2x - x/13 = 0: loads as written, xfrac fusion gives (25/13)x = 0', () => {
+  const parsed = parseLatexEquation('2x - x/13 = 0')
+  assertEqual(parsed.ok, true)
+  if (!parsed.ok) return
+  assertEqual(parsed.state.left.terms.length, 2, 'typed equation must stay unfused')
+
+  const cand = findFusionCandidate(parsed.state)
+  assertOk(cand !== null && cand.type === 'xfrac', 'expected xfrac fusion candidate')
+  if (!cand) return
+  const fused = applyFusion(parsed.state, cand)
+  assertEqual(fused.ok, true)
+  if (!fused.ok) return
+  assertEqual(formatEq(fused.state), '25/13x = 0')
+  const xt = fused.state.left.terms.find((t) => t.kind === 'x')!
+  assertOk(xt.kind === 'x' && eqF(xt.coeff, frac(25, 13)), 'expected (25/13)x')
+})
+
+// Test 32: fractions with a constant part never xfrac-fuse
+runTest('32. 2x = (x + 1)/5: no fusion candidate (fraction has a constant part)', () => {
+  const parsed = parseLatexEquation('2x = (x + 1)/5')
+  assertEqual(parsed.ok, true)
+  if (!parsed.ok) return
+  assertEqual(findFusionCandidate(parsed.state), null)
+})
+
+// Test 33: dragging x onto its own coeff pill fuses to x/13, same as the reverse
+runTest('33. (1/13)x = 2: dragging x onto 1/13 also gives x/13', () => {
+  const parsed = parseLatexEquation('x/13 = 2')
+  assertEqual(parsed.ok, true)
+  if (!parsed.ok) return
+  const fracTerm = parsed.state.left.terms.find((t) => t.kind === 'fraction')!
+  const distributed = distributeDivisor(parsed.state, 'left', fracTerm.id)
+  assertEqual(distributed.ok, true)
+  if (!distributed.ok) return
+  const eq = distributed.state
+
+  const xt = eq.left.terms.find((t) => t.kind === 'x')!
+  const xLoc = locateTerm(eq, xt.id)!
+  assertEqual(xLoc.role, 'top')
+
+  const check = manualFusionCheck(eq, xLoc, xLoc)
+  assertEqual(check.ok, true)
+  if (!check.ok) return
+  assertEqual(check.candidate.type, 'coeffx')
+  const fused = applyFusion(eq, check.candidate)
+  assertEqual(fused.ok, true)
+  if (!fused.ok) return
+  assertEqual(formatEq(fused.state), 'x/13 = 2')
+  const sol = solveLinearEquation(fused.state)
+  assertOk(sol !== null && eqF(sol, frac(26)), 'fusion must preserve x = 26')
+})
+
+console.log(`\nSummary: ${passed} passed, ${failed} failed`)
+if (failed > 0) throw new Error(`${failed} test(s) failed`)
