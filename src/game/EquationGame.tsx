@@ -15,6 +15,7 @@ import {
 } from "../components/ChatCustomLayout";
 import { PixelCat } from "../components/PixelCat";
 import { createPortal } from "react-dom";
+import { cloneDragTile, hideDragSource } from "./dragVisuals";
 import {
   applyFusion,
   bracketFactor,
@@ -66,6 +67,7 @@ interface DragPayload {
   bracketId?: string;
   fractionId?: string;
   factorId?: string;
+  isGroup?: boolean;
   tex: string;
   tileColor: string;
 }
@@ -79,7 +81,9 @@ interface FusionHover {
 interface ActiveDrag {
   payload: DragPayload;
   ghostHtml: string;
-  sourceEl: HTMLElement | null;
+  ghostScale: number;
+  sourceEl: HTMLElement;
+  restoreSource?: () => void;
   startX: number;
   startY: number;
   x: number;
@@ -1046,9 +1050,8 @@ export function EquationGame() {
       const dy = e.clientY - current.startY;
       const moved = current.isDragging || Math.hypot(dx, dy) >= 8;
       if (!current.isDragging && moved) {
-        if (current.sourceEl) {
-          current.sourceEl.style.visibility = "hidden";
-        }
+        const isGroup = current.payload.isGroup || current.payload.kind === "bracket-only";
+        current.restoreSource = hideDragSource(current.sourceEl, isGroup);
         if (!mutedRef.current) {
           playSound("/remove-effect.mp3", undefined, 0.5);
         }
@@ -1067,15 +1070,18 @@ export function EquationGame() {
       setDrag(updated);
     };
 
-    const handleUp = () => {
+    const clearDrag = () => {
       const current = dragRef.current;
       dragRef.current = null;
       setDrag(null);
       setHoveredTarget(null);
+      current?.restoreSource?.();
+      return current;
+    };
+
+    const handleUp = () => {
+      const current = clearDrag();
       if (!current) return;
-      if (current.sourceEl) {
-        current.sourceEl.style.visibility = "";
-      }
 
       const { payload, isDragging } = current;
 
@@ -1120,11 +1126,11 @@ export function EquationGame() {
 
     window.addEventListener("pointermove", handleMove);
     window.addEventListener("pointerup", handleUp);
-    window.addEventListener("pointercancel", handleUp);
+    window.addEventListener("pointercancel", clearDrag);
     return () => {
       window.removeEventListener("pointermove", handleMove);
       window.removeEventListener("pointerup", handleUp);
-      window.removeEventListener("pointercancel", handleUp);
+      window.removeEventListener("pointercancel", clearDrag);
     };
   }, [drag !== null, equation, applyOutcome, startManualFusion, showWarning]);
 
@@ -1138,11 +1144,13 @@ export function EquationGame() {
       ? document.querySelector(`[data-bracket-id="${payload.bracketId}"]`)
       : null;
     const bracketRect = bracketEl ? bracketEl.getBoundingClientRect() : null;
+    const sourceEl = e.currentTarget as HTMLElement;
 
     const next: ActiveDrag = {
       payload,
-      ghostHtml: (e.currentTarget as HTMLElement).outerHTML,
-      sourceEl: e.currentTarget as HTMLElement,
+      ghostHtml: cloneDragTile(sourceEl),
+      ghostScale: eqScale,
+      sourceEl,
       startX: e.clientX,
       startY: e.clientY,
       x: e.clientX,
@@ -1238,6 +1246,17 @@ export function EquationGame() {
       const isPlainOne = isOneF(bf);
       const showNumericFactor = !isNegOne && !isPlainOne;
       const innerBracketHoverId = `inner-bracket:${t.id}`;
+      const multiplierHoverId = `mult:${t.id}`;
+      const hoverMultiplier = () => setHoveredTarget(multiplierHoverId);
+      const leaveMultiplier = (e: React.PointerEvent) => {
+        e.stopPropagation();
+        setHoveredTarget(parentHoverId ?? null);
+      };
+      const multiplierStyle = inFraction
+        ? `touch-none cursor-grab active:cursor-grabbing ${
+            hoveredTarget === multiplierHoverId ? "ring-4 ring-[#303030]" : ""
+          }`
+        : "";
       const startExpansion = (e: React.PointerEvent) =>
         startPointer(e, {
           kind: "multiplier",
@@ -1255,7 +1274,9 @@ export function EquationGame() {
         >
           {(isNegOne || (isPlainOne && showSign)) && (
             <span
-              className="font-black text-[#303030]"
+              className={`font-black text-[#303030] ${isNegOne ? multiplierStyle : ""}`}
+              onPointerMove={inFraction && isNegOne ? hoverMultiplier : undefined}
+              onPointerLeave={inFraction && isNegOne ? leaveMultiplier : undefined}
               onPointerDown={inFraction && isNegOne ? startExpansion : undefined}
             >
               {isNegOne ? "−" : "+"}
@@ -1263,12 +1284,14 @@ export function EquationGame() {
           )}
           {showNumericFactor && (
             <span
+              onPointerMove={inFraction ? hoverMultiplier : undefined}
+              onPointerLeave={inFraction ? leaveMultiplier : undefined}
               onPointerDown={inFraction ? startExpansion : undefined}
               className={`rounded-xl text-[#303030] transition-all duration-300 ease-out ${
                 showTileColors
                   ? "bg-[var(--tile-const)] px-3 py-1.5"
                   : "bg-transparent px-0.5 py-0.5"
-              }`}
+              } ${multiplierStyle}`}
             >
               <MathTex tex={fracToTex(bf, showSign)} />
             </span>
@@ -1513,6 +1536,7 @@ export function EquationGame() {
               kind: "term",
               fromSide: sideName,
               termId: t.id,
+              isGroup: true,
               tex: "",
               tileColor: "#FBB04C",
             });
@@ -1602,6 +1626,7 @@ export function EquationGame() {
                   kind: "divisor",
                   fromSide: sideName,
                   fractionId: t.id,
+                  isGroup: !isSimpleDenConst,
                   tex: "",
                   tileColor: "#FBB04C",
                 });
@@ -1660,6 +1685,7 @@ export function EquationGame() {
             kind: "term",
             fromSide: sideName,
             termId: t.id,
+            isGroup: true,
             tex: "(\\dots)",
             tileColor: "#7482C4",
           });
@@ -2583,7 +2609,8 @@ export function EquationGame() {
         <div
           className="pointer-events-none fixed left-0 top-0 z-50"
           style={{
-            transform: `translate(${drag.x}px, ${drag.y}px) translate(-50%, -55%)`,
+            transform: `translate(${drag.x}px, ${drag.y}px) scale(${drag.ghostScale}) translate(-50%, -55%)`,
+            transformOrigin: "top left",
           }}
         >
           <div

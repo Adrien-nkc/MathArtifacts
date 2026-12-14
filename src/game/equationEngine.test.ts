@@ -41,6 +41,7 @@ import {
   statsAfterUndo,
   statsReset,
 } from './gameStats.ts'
+import { cloneDragTile, hideDragSource } from './dragVisuals.ts'
 
 const TEST_LATEX = '5-\\frac{2(x-3)}{4}=\\frac{x}{3}-(x-1)'
 
@@ -1019,6 +1020,77 @@ runTest('34. Expand 3(2x - 5) in a numerator while keeping the fraction and othe
   assertEqual(JSON.stringify(result.state.left.terms.slice(1)), JSON.stringify(eq.left.terms.slice(1)))
   assertEqual(JSON.stringify(result.state.right), JSON.stringify(eq.right))
   assertEqual(JSON.stringify(result.state.restrictions), JSON.stringify(eq.restrictions))
+})
+
+runTest('A floating tile keeps the font and display of its source in a fraction', () => {
+  const originalGetComputedStyle = globalThis.getComputedStyle
+  const clone = { style: {}, outerHTML: '<span>3</span>' }
+  const source = { cloneNode: () => clone } as unknown as HTMLElement
+  const fractionTileStyle = { display: 'block', fontSize: '36px', fontWeight: '700', lineHeight: '40px' }
+  globalThis.getComputedStyle = () => fractionTileStyle as CSSStyleDeclaration
+
+  try {
+    assertEqual(cloneDragTile(source), clone.outerHTML)
+    assertEqual(JSON.stringify(clone.style), JSON.stringify(fractionTileStyle))
+  } finally {
+    globalThis.getComputedStyle = originalGetComputedStyle
+  }
+})
+
+runTest('Drag source visibility changes with transitions disabled and restores its styles', () => {
+  const originalGetComputedStyle = globalThis.getComputedStyle
+  const style = { transitionProperty: 'all', visibility: '' }
+  const source = { style } as HTMLElement
+  const committed: string[] = []
+  globalThis.getComputedStyle = () => ({
+    getPropertyValue(property: string) {
+      assertEqual(property, 'visibility')
+      assertEqual(style.transitionProperty, 'none')
+      committed.push(style.visibility)
+      return style.visibility
+    },
+  }) as CSSStyleDeclaration
+
+  try {
+    const restore = hideDragSource(source)
+    assertEqual(style.visibility, 'hidden')
+    assertEqual(style.transitionProperty, 'all')
+    restore()
+    assertEqual(style.visibility, '')
+    assertEqual(style.transitionProperty, 'all')
+    assertEqual(JSON.stringify(committed), '["hidden",""]')
+  } finally {
+    globalThis.getComputedStyle = originalGetComputedStyle
+  }
+})
+
+runTest('Dragging a group hides its entire subtree and restores its original styles', () => {
+  const originalGetComputedStyle = globalThis.getComputedStyle
+  const style = { transitionProperty: 'all', opacity: '', pointerEvents: '', visibility: '' }
+  const source = { style } as HTMLElement
+  const committed: string[] = []
+  globalThis.getComputedStyle = () => ({
+    getPropertyValue(property: string) {
+      assertEqual(property, 'opacity')
+      assertEqual(style.transitionProperty, 'none')
+      committed.push(style.opacity)
+      return style.opacity
+    },
+  }) as CSSStyleDeclaration
+
+  try {
+    const restore = hideDragSource(source, true)
+    assertEqual(style.opacity, '0')
+    assertEqual(style.pointerEvents, 'none')
+    assertEqual(style.visibility, '')
+    restore()
+    assertEqual(style.opacity, '')
+    assertEqual(style.pointerEvents, '')
+    assertEqual(style.transitionProperty, 'all')
+    assertEqual(JSON.stringify(committed), '["0",""]')
+  } finally {
+    globalThis.getComputedStyle = originalGetComputedStyle
+  }
 })
 
 console.log(`\nSummary: ${passed} passed, ${failed} failed`)
