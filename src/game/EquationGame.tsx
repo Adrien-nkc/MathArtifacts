@@ -505,9 +505,9 @@ function getTutorialStage(eq: EquationState): TutorialStage {
 
 export function EquationGame() {
   const [levelIdx, setLevelIdx] = useState(0);
-  const [mode, setMode] = useState<"levels" | "custom" | "tutorial" | "chat">(
-    "levels",
-  );
+  const [mode, setMode] = useState<
+    "levels" | "custom" | "tutorial" | "chat" | "sandbox"
+  >("levels");
   const [chatMessages, setChatMessages] = useState<ChatMessageData[]>([
     {
       id: "preset-welcome",
@@ -553,6 +553,17 @@ export function EquationGame() {
   const [fusionNonce, setFusionNonce] = useState(0);
   const [fusionPending, setFusionPending] = useState(false);
   const [showTileColors, setShowTileColors] = useState(true);
+  const [termColors, setTermColors] = useState({
+    const: "#FBB04C",
+    x: "#FF8B7B",
+    bracket: "#7482C4",
+  });
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsPos, setSettingsPos] = useState<{
+    top: number;
+    right: number;
+  } | null>(null);
+  const settingsBtnRef = useRef<HTMLButtonElement | null>(null);
   const [damianAnswer, setDamianAnswer] = useState<string | null>(null);
   const [replyDraft, setReplyDraft] = useState("");
   const [tutorialFusionIntro, setTutorialFusionIntro] = useState<
@@ -566,6 +577,46 @@ export function EquationGame() {
   useEffect(() => {
     modeRef.current = mode;
   }, [mode]);
+
+  // Term colours are exposed as CSS variables on <html> so every tile —
+  // including the drag ghost portalled to document.body — picks them up.
+  useEffect(() => {
+    const root = document.documentElement;
+    root.style.setProperty("--tile-const", termColors.const);
+    root.style.setProperty("--tile-x", termColors.x);
+    root.style.setProperty("--tile-bracket", termColors.bracket);
+    return () => {
+      root.style.removeProperty("--tile-const");
+      root.style.removeProperty("--tile-x");
+      root.style.removeProperty("--tile-bracket");
+    };
+  }, [termColors]);
+
+  // Close the colour settings menu on outside click or Escape.
+  useEffect(() => {
+    if (!settingsOpen) return;
+    const onPointerDown = (e: PointerEvent) => {
+      const menu = document.getElementById("eq-settings-menu");
+      const btn = settingsBtnRef.current;
+      if (
+        menu &&
+        !menu.contains(e.target as Node) &&
+        btn &&
+        !btn.contains(e.target as Node)
+      ) {
+        setSettingsOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setSettingsOpen(false);
+    };
+    document.addEventListener("pointerdown", onPointerDown, true);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("pointerdown", onPointerDown, true);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [settingsOpen]);
 
   const equalsRef = useRef<HTMLDivElement | null>(null);
   const leftSideRef = useRef<HTMLDivElement | null>(null);
@@ -594,9 +645,10 @@ export function EquationGame() {
 
   const solvedResult = checkSolvedSide(equation);
   const solvedValue = solvedResult?.value ?? null;
+  const blankMode = mode === "chat" || mode === "sandbox";
   const gameVisible = !(mode === "custom" && customInitial === null);
   const showSolvedBanner =
-    mode !== "chat" &&
+    !blankMode &&
     gameVisible &&
     solvedResult !== null &&
     fusing === null &&
@@ -711,7 +763,7 @@ export function EquationGame() {
       setHasMoved(true);
       setSwapping(false);
       if (!mutedRef.current) {
-        playSound("/swap-effect.wav");
+        playSound("/swap-effect.wav", undefined, 0.4);
       }
     }, 800);
   };
@@ -821,7 +873,9 @@ export function EquationGame() {
     setTutorialFusionIntro("pending");
   };
 
-  const switchMode = (nextMode: "levels" | "custom" | "tutorial" | "chat") => {
+  const switchMode = (
+    nextMode: "levels" | "custom" | "tutorial" | "chat" | "sandbox",
+  ) => {
     if (swapTimerRef.current) window.clearTimeout(swapTimerRef.current);
     setSwapping(false);
     pendingMoveRef.current = false;
@@ -830,7 +884,7 @@ export function EquationGame() {
     setMode(nextMode);
     setWarning(null);
     setFusing(null);
-    if (nextMode === "chat") {
+    if (nextMode === "chat" || nextMode === "sandbox") {
       return;
     }
     setStats(statsReset());
@@ -1156,7 +1210,7 @@ export function EquationGame() {
           key={t.id}
           className={`rounded-xl text-[#303030] transition-all duration-300 ease-out ${
             showTileColors
-              ? "bg-[#FBB04C] px-3 py-1.5"
+              ? "bg-[var(--tile-const)] px-3 py-1.5"
               : "bg-transparent px-0.5 py-0.5"
           } ${extraAnim}`}
         >
@@ -1170,7 +1224,7 @@ export function EquationGame() {
           key={t.id}
           className={`rounded-xl text-[#303030] transition-all duration-300 ease-out ${
             showTileColors
-              ? "bg-[#FF8B7B] px-3 py-1.5"
+              ? "bg-[var(--tile-x)] px-3 py-1.5"
               : "bg-transparent px-0.5 py-0.5"
           } ${extraAnim}`}
         >
@@ -1212,7 +1266,7 @@ export function EquationGame() {
               onPointerDown={inFraction ? startExpansion : undefined}
               className={`rounded-xl text-[#303030] transition-all duration-300 ease-out ${
                 showTileColors
-                  ? "bg-[#FBB04C] px-3 py-1.5"
+                  ? "bg-[var(--tile-const)] px-3 py-1.5"
                   : "bg-transparent px-0.5 py-0.5"
               }`}
             >
@@ -1243,7 +1297,7 @@ export function EquationGame() {
             }}
             className={`touch-none inline-flex cursor-grab items-center rounded-xl border-2 text-[#303030] transition-all duration-300 ease-out active:cursor-grabbing ${
               showTileColors
-                ? `gap-1 ${hasBracketAncestor ? "border-[#F9EFE3]" : "border-transparent"} bg-[#7482C4] px-2.5 py-1`
+                ? `gap-1 ${hasBracketAncestor ? "border-[#F9EFE3]" : "border-transparent"} bg-[var(--tile-bracket)] px-2.5 py-1`
                 : "gap-0.5 border-transparent bg-transparent px-0.5 py-0.5"
             } ${
               hoveredTarget === innerBracketHoverId
@@ -1321,7 +1375,7 @@ export function EquationGame() {
             fusingThis
               ? "bg-[#7482C4]"
               : showTileColors
-                ? "bg-[#FBB04C]"
+                ? "bg-[var(--tile-const)]"
                 : "bg-transparent"
           } ${fusingAnimClass(t.id)} ${revealId === t.id ? "anim-fuse-reveal" : ""} ${
             shakeThis ? "scale-95 opacity-70" : ""
@@ -1361,7 +1415,7 @@ export function EquationGame() {
               }
               className={`relative touch-none cursor-grab rounded-2xl text-3xl font-bold text-[#303030] transition-all duration-300 ease-out hover:ring-4 hover:ring-[#303030] active:cursor-grabbing sm:text-5xl ${
                 showTileColors
-                  ? "bg-[#FBB04C] px-3.5 py-2.5 sm:px-4 sm:py-3"
+                  ? "bg-[var(--tile-x)] px-3.5 py-2.5 sm:px-4 sm:py-3"
                   : "bg-transparent px-0.5 py-1 sm:px-1 sm:py-1.5"
               } ${coeffFusing ? "anim-fuse-right bg-[#7482C4]" : ""}`}
             >
@@ -1387,7 +1441,7 @@ export function EquationGame() {
                 fusingThis
                   ? "bg-[#7482C4]"
                   : showTileColors
-                    ? "bg-[#FF8B7B]"
+                    ? "bg-[var(--tile-x)]"
                     : "bg-transparent"
               } ${fusingAnimClass(t.id)} ${revealId === t.id ? "anim-fuse-reveal" : ""}`}
             >
@@ -1420,7 +1474,7 @@ export function EquationGame() {
             fusingThis
               ? "bg-[#7482C4]"
               : showTileColors
-                ? "bg-[#FF8B7B]"
+                ? "bg-[var(--tile-x)]"
                 : "bg-transparent"
           } ${fusingAnimClass(t.id)} ${revealId === t.id ? "anim-fuse-reveal" : ""} ${
             shakeThis ? "scale-95 opacity-70" : ""
@@ -1501,7 +1555,9 @@ export function EquationGame() {
                         isFusingTile(nt.id)
                           ? "bg-[#7482C4]"
                           : showTileColors
-                            ? "bg-[#FBB04C]"
+                            ? nt.kind === "x"
+                              ? "bg-[var(--tile-x)]"
+                              : "bg-[var(--tile-const)]"
                             : "bg-transparent"
                       } ${fusingAnimClass(nt.id)} ${
                         revealId === nt.id ? "anim-fuse-reveal" : ""
@@ -1556,7 +1612,7 @@ export function EquationGame() {
                       denFusing
                         ? "bg-[#7482C4]"
                         : showTileColors
-                          ? "bg-[#FBB04C]"
+                          ? "bg-[var(--tile-const)]"
                           : "bg-transparent"
                     } ${fusingAnimClass(denId)}`
                   : `${showTileColors ? "gap-1.5 bg-[#303030]/10 px-3 py-2" : "gap-0.5 bg-transparent px-1 py-0.5"}`
@@ -1691,7 +1747,7 @@ export function EquationGame() {
                   fFusing
                     ? "bg-[#7482C4]"
                     : showTileColors
-                      ? "bg-[#FBB04C]"
+                      ? "bg-[var(--tile-const)]"
                       : "bg-transparent"
                 } ${fusingAnimClass(f.id)} ${
                   revealId === f.id ? "anim-fuse-reveal" : ""
@@ -1732,7 +1788,7 @@ export function EquationGame() {
           }}
           className={`touch-none flex cursor-grab items-center rounded-2xl text-2xl font-bold text-[#303030] transition-all duration-300 ease-out active:cursor-grabbing sm:text-4xl ${
             showTileColors
-              ? "gap-1.5 bg-[#7482C4] px-3 py-2 sm:px-4 sm:py-2.5"
+              ? "gap-1.5 bg-[var(--tile-bracket)] px-3 py-2 sm:px-4 sm:py-2.5"
               : "gap-0.5 bg-transparent px-1 py-0.5 sm:px-1.5 sm:py-1"
           } ${hoveredTarget === bracketHoverId ? "ring-4 ring-[#303030]" : ""}`}
         >
@@ -1947,7 +2003,7 @@ export function EquationGame() {
   return (
     <div
       className={`flex w-full select-none flex-col items-center justify-between bg-[#F9EFE3] px-4 text-[#303030] sm:px-8 ${
-        mode === "chat"
+        blankMode
           ? "h-screen overflow-hidden pt-6 pb-4"
           : "min-h-screen py-6"
       }`}
@@ -2007,9 +2063,21 @@ export function EquationGame() {
             >
               Chat
             </button>
+            <button
+              type="button"
+              disabled={swapping}
+              onClick={() => switchMode("sandbox")}
+              className={`cursor-pointer py-1.5 text-sm font-bold text-[#303030] disabled:cursor-not-allowed disabled:opacity-50 ${
+                mode === "sandbox"
+                  ? "underline decoration-2 underline-offset-4"
+                  : "opacity-70 hover:opacity-100"
+              }`}
+            >
+              Sandbox
+            </button>
           </div>
 
-          {mode !== "chat" && (
+          {!blankMode && (
             <div className="flex items-center gap-2">
               <button
                 type="button"
@@ -2066,11 +2134,52 @@ export function EquationGame() {
                   {!showTileColors && <path d="M4 20 20 4" />}
                 </svg>
               </button>
+              <button
+                type="button"
+                ref={settingsBtnRef}
+                disabled={swapping}
+                onClick={() => {
+                  if (settingsOpen) {
+                    setSettingsOpen(false);
+                    return;
+                  }
+                  const rect = settingsBtnRef.current?.getBoundingClientRect();
+                  if (rect) {
+                    setSettingsPos({
+                      top: Math.min(
+                        rect.bottom + 8,
+                        window.innerHeight - 280,
+                      ),
+                      right: window.innerWidth - rect.right,
+                    });
+                  }
+                  setSettingsOpen(true);
+                }}
+                aria-label="Equation colours"
+                title="Equation colours"
+                aria-expanded={settingsOpen}
+                className="cursor-pointer bg-transparent p-2 text-[#303030] transition-transform duration-150 ease-in hover:scale-105 hover:rotate-40 disabled:cursor-not-allowed disabled:opacity-35 disabled:hover:scale-100"
+              >
+                <svg
+                  aria-hidden="true"
+                  width="18"
+                  height="18"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="2"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                >
+                  <circle cx="12" cy="12" r="3" />
+                  <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
+                </svg>
+              </button>
             </div>
           )}
         </header>
 
-        {mode !== "chat" && (
+        {!blankMode && (
           <div className="flex min-h-10 flex-wrap items-center justify-center gap-3">
             {equation.restrictions.map((r) => (
               <span
@@ -2089,8 +2198,10 @@ export function EquationGame() {
         )}
       </div>
 
-      {/* Center of attention: chat OR input screen OR live equation */}
-      {mode === "chat" ? (
+      {/* Center of attention: chat OR sandbox OR input screen OR live equation */}
+      {mode === "sandbox" ? (
+        <main className="relative z-[2] flex min-h-0 w-full max-w-5xl flex-1 flex-col overflow-hidden pt-2" />
+      ) : mode === "chat" ? (
         <main className="relative z-[2] flex min-h-0 w-full max-w-5xl flex-1 flex-col overflow-hidden pt-2">
           <ChatCustomLayout
             messages={chatMessages}
@@ -2484,8 +2595,8 @@ export function EquationGame() {
         </div>
       )}
 
-      {/* Centered level buttons (hidden in Write your own equation / Chat mode) */}
-      {mode !== "chat" && (
+      {/* Centered level buttons (hidden in Write your own equation / Chat / Sandbox mode) */}
+      {!blankMode && (
         <footer className="relative z-[2] flex min-h-9 items-center justify-center">
           {mode === "levels" && (
             <div className="flex items-center gap-1.5">
@@ -2508,6 +2619,57 @@ export function EquationGame() {
           )}
         </footer>
       )}
+
+      {/* Equation colour settings menu */}
+      {settingsOpen &&
+        settingsPos &&
+        createPortal(
+          <div
+            id="eq-settings-menu"
+            className="fixed z-[120] w-60 rounded-2xl border-2 border-[#303030] bg-[#F9EFE3] p-4 text-[#303030]"
+            style={{ top: settingsPos.top, right: settingsPos.right }}
+          >
+              <div className="mb-2 text-xs font-extrabold uppercase tracking-wide opacity-70">
+                Equation colours
+              </div>
+              {(
+                [
+                  ["Numbers", "const"],
+                  ["x terms", "x"],
+                  ["Brackets", "bracket"],
+                ] as const
+              ).map(([label, key]) => (
+                <div
+                  key={key}
+                  className="flex items-center justify-between gap-3 py-1.5 text-sm font-bold"
+                >
+                  {label}
+                  <input
+                    type="color"
+                    value={termColors[key]}
+                    onChange={(e) =>
+                      setTermColors((c) => ({ ...c, [key]: e.target.value }))
+                    }
+                    className="eq-color-input h-8 w-12 cursor-pointer appearance-none rounded-lg border-0 bg-transparent p-0"
+                  />
+                </div>
+              ))}
+              <button
+                type="button"
+                onClick={() =>
+                  setTermColors({
+                    const: "#FBB04C",
+                    x: "#FF8B7B",
+                    bracket: "#7482C4",
+                  })
+                }
+                className="mt-2 w-full cursor-pointer rounded-xl bg-[#303030] px-3 py-2 text-xs font-bold text-[#F9EFE3] transition-transform duration-150 hover:scale-[1.02]"
+              >
+                Restore defaults
+              </button>
+          </div>,
+          document.body,
+        )}
     </div>
   );
 }

@@ -231,3 +231,13 @@ math-field::part(container) {
 math-field::part(virtual-keyboard-toggle) {
   display: none;
 }
+
+/* Borderless native colour picker swatch */
+.eq-color-input::-webkit-color-swatch-wrapper {
+  padding: 0;
+}
+
+.eq-color-input::-webkit-color-swatch {
+  border: none;
+  border-radius: 0.5rem;
+}
