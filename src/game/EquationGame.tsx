@@ -552,6 +552,8 @@ export function EquationGame() {
   const [fusionNonce, setFusionNonce] = useState(0);
   const [fusionPending, setFusionPending] = useState(false);
   const [showTileColors, setShowTileColors] = useState(true);
+  const [damianAnswer, setDamianAnswer] = useState<string | null>(null);
+  const [replyDraft, setReplyDraft] = useState("");
   const [tutorialFusionIntro, setTutorialFusionIntro] = useState<
     "pending" | "showing" | "dismissed"
   >("pending");
@@ -618,6 +620,21 @@ export function EquationGame() {
       ),
     [showTutorialCircle, tutorialStage],
   );
+
+  // Meow once when the player enters the tutorial.
+  const wasTutorialRef = useRef(false);
+  useEffect(() => {
+    const isTutorial = mode === "tutorial";
+    if (isTutorial && !wasTutorialRef.current && !mutedRef.current) {
+      playSound("/cat-meow.mp3");
+    }
+    wasTutorialRef.current = isTutorial;
+  }, [mode]);
+
+  // A new Damian instruction replaces any previous test reply.
+  useEffect(() => {
+    setDamianAnswer(null);
+  }, [tutorialStage?.key]);
 
   const showWarning = useCallback((msg: string, errorId?: string) => {
     setWarning(msg);
@@ -1027,7 +1044,8 @@ export function EquationGame() {
 
   const startPointer = (e: React.PointerEvent, payload: DragPayload) => {
     e.stopPropagation();
-    if (solvedValue !== null || swapping || fusionPending) return;
+    if (solvedValue !== null || swapping || fusionPending || fusing !== null)
+      return;
     const eqRect = equalsRef.current?.getBoundingClientRect();
     const equalsX = eqRect ? eqRect.left + eqRect.width / 2 : null;
     const bracketEl = payload.bracketId
@@ -2213,7 +2231,7 @@ export function EquationGame() {
               <PixelCat className="h-16 w-20 shrink-0 sm:h-20 sm:w-24" />
               <div className="flex flex-1 flex-col gap-2 rounded-2xl border-2 border-[#303030] bg-[#FFF8F0] px-4 py-3 text-[#303030]">
                 <p className="text-sm font-bold leading-snug sm:text-base">
-                  {tutorialStage.text}
+                  {damianAnswer ?? tutorialStage.text}
                 </p>
                 <div className="flex items-center justify-between gap-3">
                   <span className="text-xs font-bold text-[#303030]/60">
@@ -2233,6 +2251,32 @@ export function EquationGame() {
                     </span>
                   ) : null}
                 </div>
+                <form
+                  className="flex items-center gap-2 border-t border-[#303030]/15 pt-2"
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    const msg = replyDraft.trim();
+                    if (!msg) return;
+                    setDamianAnswer(
+                      `Purr-fect! You said "${msg}". (test reply)`,
+                    );
+                    setReplyDraft("");
+                  }}
+                >
+                  <input
+                    type="text"
+                    value={replyDraft}
+                    onChange={(e) => setReplyDraft(e.target.value)}
+                    placeholder="Reply"
+                    className="min-w-0 flex-1 bg-transparent px-1 py-1 text-xs font-bold text-[#303030] placeholder:text-[#303030]/50 focus:outline-none"
+                  />
+                  <button
+                    type="submit"
+                    className="cursor-pointer text-xs font-extrabold text-[#303030] underline-offset-2 transition-colors hover:text-[#7482C4] hover:underline"
+                  >
+                    Send
+                  </button>
+                </form>
               </div>
             </div>
           )}

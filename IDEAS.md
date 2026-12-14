@@ -1,1 +1,1 @@
-add a "pet" pixel assistant that will help you through the tutorial using dialogue. it should be more conversational so instead of whole paragraphs it gives like "Welcome!" and then the user press a button to move to the next line of dialogue.
+ONLY when terms are in the fusion animation, do not allow to grab and drag another term.
