@@ -582,6 +582,7 @@ export function EquationGame() {
   const manualFusionRef = useRef<FusionCandidate | null>(null);
   const manualPreStatsRef = useRef<GameStats | null>(null);
   const justSwappedRef = useRef(false);
+  const negateOnRef = useRef(false);
   const statsRef = useRef(stats);
   const mutedRef = useRef(muted);
   useEffect(() => {
@@ -718,8 +719,10 @@ export function EquationGame() {
   const handleNegateSides = () => {
     if (drag?.isDragging || fusing !== null || swapping || fusionPending)
       return;
-    // Consecutive presses toggle: "on" negates, "off" negates back.
-    const togglingOff = history[history.length - 1]?.negate === "on";
+    // x(-1) toggles the sign of both sides: pressing again un-negates,
+    // regardless of any swaps or moves in between.
+    const togglingOff = negateOnRef.current;
+    negateOnRef.current = !togglingOff;
     setHistory((prev) => [
       ...prev,
       {
@@ -747,6 +750,7 @@ export function EquationGame() {
     setSwapping(false);
     pendingMoveRef.current = false;
     clearPendingFusion();
+    negateOnRef.current = false;
     setStats(statsReset());
     setLevelIdx(idx);
     setEquation(LEVELS[idx].initial());
@@ -765,6 +769,7 @@ export function EquationGame() {
     clearPendingFusion();
     const prev = history[history.length - 1];
     setHistory((h) => h.slice(0, -1));
+    if (prev.negate) negateOnRef.current = prev.negate === "off";
     setEquation(prev.state);
     setStats(statsAfterUndo(prev.stats));
     setWarning(null);
@@ -776,6 +781,7 @@ export function EquationGame() {
     setSwapping(false);
     pendingMoveRef.current = false;
     clearPendingFusion();
+    negateOnRef.current = false;
     setStats(statsReset());
     setComboMult(0);
     if (mode === "custom" && customInitial) {
@@ -805,6 +811,7 @@ export function EquationGame() {
     setCustomError(null);
     setCustomInitial(parsed.state);
     setEquation(cloneState(parsed.state));
+    negateOnRef.current = false;
     setStats(statsReset());
     setComboMult(0);
     setHistory([]);
@@ -819,6 +826,7 @@ export function EquationGame() {
     setSwapping(false);
     pendingMoveRef.current = false;
     clearPendingFusion();
+    negateOnRef.current = false;
     setMode(nextMode);
     setWarning(null);
     setFusing(null);
@@ -2389,6 +2397,7 @@ export function EquationGame() {
                   onClick={() => {
                     pendingMoveRef.current = false;
                     clearPendingFusion();
+                    negateOnRef.current = false;
                     setStats(statsReset());
                     setComboMult(0);
                     setCustomInitial(null);
