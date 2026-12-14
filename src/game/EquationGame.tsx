@@ -1438,7 +1438,7 @@ export function EquationGame() {
               }
               className={`relative touch-none cursor-grab rounded-2xl text-3xl font-bold text-[#303030] transition-all duration-300 ease-out hover:ring-4 hover:ring-[#303030] active:cursor-grabbing sm:text-5xl ${
                 showTileColors
-                  ? "bg-[var(--tile-x)] px-3.5 py-2.5 sm:px-4 sm:py-3"
+                  ? "bg-[var(--tile-const)] px-3.5 py-2.5 sm:px-4 sm:py-3"
                   : "bg-transparent px-0.5 py-1 sm:px-1 sm:py-1.5"
               } ${coeffFusing ? "anim-fuse-right bg-[#7482C4]" : ""}`}
             >
