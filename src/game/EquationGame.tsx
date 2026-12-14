@@ -1114,6 +1114,7 @@ export function EquationGame() {
     sideName: SideName,
     extraAnim = "",
     parentHoverId?: string,
+    hasBracketAncestor = false,
   ) => {
     const showSign = idx > 0;
     if (t.kind === "const") {
@@ -1197,7 +1198,7 @@ export function EquationGame() {
             }}
             className={`touch-none inline-flex cursor-grab items-center rounded-xl border-2 text-[#303030] transition-all duration-300 ease-out active:cursor-grabbing ${
               showTileColors
-                ? "gap-1 border-[#F9EFE3] bg-[#7482C4] px-2.5 py-1"
+                ? `gap-1 ${hasBracketAncestor ? "border-[#F9EFE3]" : "border-transparent"} bg-[#7482C4] px-2.5 py-1`
                 : "gap-0.5 border-transparent bg-transparent px-0.5 py-0.5"
             } ${
               hoveredTarget === innerBracketHoverId
@@ -1207,7 +1208,7 @@ export function EquationGame() {
           >
             <MathTex tex="(" />
             {t.inner.map((innerT, i) =>
-              renderInnerTerm(innerT, i, sideName, "", innerBracketHoverId),
+              renderInnerTerm(innerT, i, sideName, "", innerBracketHoverId, true),
             )}
             <MathTex tex=")" />
           </span>
@@ -1227,13 +1228,13 @@ export function EquationGame() {
           <span className="inline-flex flex-col items-center gap-1.5">
             <span className="flex flex-nowrap items-center justify-center gap-1">
               {t.num.map((nt, i) =>
-                renderInnerTerm(nt, i, sideName, "", parentHoverId),
+                renderInnerTerm(nt, i, sideName, "", parentHoverId, hasBracketAncestor),
               )}
             </span>
             <span className="h-0.5 w-full rounded-full bg-[#303030]" />
             <span className="flex flex-nowrap items-center justify-center gap-1">
               {t.den.map((dt, i) =>
-                renderInnerTerm(dt, i, sideName, "", parentHoverId),
+                renderInnerTerm(dt, i, sideName, "", parentHoverId, hasBracketAncestor),
               )}
             </span>
           </span>
@@ -1690,7 +1691,7 @@ export function EquationGame() {
         >
           <MathTex tex="(" />
           {t.inner.map((innerT, i) =>
-            renderInnerTerm(innerT, i, sideName, "", bracketHoverId),
+            renderInnerTerm(innerT, i, sideName, "", bracketHoverId, true),
           )}
           <MathTex tex=")" />
         </div>
