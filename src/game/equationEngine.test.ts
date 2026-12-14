@@ -1000,5 +1000,26 @@ runTest('33. (1/13)x = 2: dragging x onto 1/13 also gives x/13', () => {
   assertOk(sol !== null && eqF(sol, frac(26)), 'fusion must preserve x = 26')
 })
 
+runTest('34. Expand 3(2x - 5) in a numerator while keeping the fraction and other terms', () => {
+  const parsed = parseLatexEquation('\\frac{3(2x-5)}{4} - \\frac{x+7}{6} = \\frac{5x-1}{3} + 2')
+  if (!parsed.ok) throw new Error(parsed.reason)
+  const eq = parsed.state
+  const [fraction] = eq.left.terms
+  if (fraction.kind !== 'fraction') throw new Error('Expected a fraction')
+  const [bracket] = fraction.num
+  assertEqual(bracket.kind, 'bracket')
+
+  const result = guardSolutionPreserved(eq, expandBracket(eq, 'left', bracket.id))
+  if (!result.ok) throw new Error(result.reason)
+  const [expanded] = result.state.left.terms
+  if (expanded.kind !== 'fraction') throw new Error('Expected the numerator to stay in its fraction')
+  assertEqual(expanded.id, fraction.id)
+  assertEqual(expanded.num.map(formatTerm).join(' '), '6x - 15')
+  assertEqual(JSON.stringify(expanded.den), JSON.stringify(fraction.den))
+  assertEqual(JSON.stringify(result.state.left.terms.slice(1)), JSON.stringify(eq.left.terms.slice(1)))
+  assertEqual(JSON.stringify(result.state.right), JSON.stringify(eq.right))
+  assertEqual(JSON.stringify(result.state.restrictions), JSON.stringify(eq.restrictions))
+})
+
 console.log(`\nSummary: ${passed} passed, ${failed} failed`)
 if (failed > 0) throw new Error(`${failed} test(s) failed`)

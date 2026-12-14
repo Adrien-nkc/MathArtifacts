@@ -276,11 +276,12 @@ function FusionBurst() {
   );
 }
 
-function playSound(src: string, fallbackSrc?: string) {
+function playSound(src: string, fallbackSrc?: string, volume = 1) {
   try {
     const audio = new Audio(src);
+    audio.volume = volume;
     if (fallbackSrc) {
-      audio.addEventListener("error", () => playSound(fallbackSrc), {
+      audio.addEventListener("error", () => playSound(fallbackSrc, undefined, volume), {
         once: true,
       });
     }
@@ -525,7 +526,7 @@ export function EquationGame() {
     level.initial(),
   );
   const [history, setHistory] = useState<
-    { state: EquationState; stats: GameStats }[]
+    { state: EquationState; stats: GameStats; negate?: "on" | "off" }[]
   >([]);
   const [stats, setStats] = useState<GameStats>(initialGameStats);
   const [hasMoved, setHasMoved] = useState(false);
@@ -717,13 +718,28 @@ export function EquationGame() {
   const handleNegateSides = () => {
     if (drag?.isDragging || fusing !== null || swapping || fusionPending)
       return;
+    // Consecutive presses toggle: "on" negates, "off" negates back.
+    const togglingOff = history[history.length - 1]?.negate === "on";
     setHistory((prev) => [
       ...prev,
-      { state: equation, stats: statsRef.current },
+      {
+        state: equation,
+        stats: statsRef.current,
+        negate: togglingOff ? "off" : "on",
+      },
     ]);
     setEquation((prev) => negateEquationSides(prev));
     setHasMoved(true);
     setWarning(null);
+    if (!mutedRef.current) {
+      playSound(
+        togglingOff
+          ? "/undo-multiply-by-minus-1-sound-effect.mp3"
+          : "/multiply-by-minus-1-sound-effect.mp3",
+        undefined,
+        togglingOff ? 0.5 : 1,
+      );
+    }
   };
 
   const selectLevel = (idx: number) => {
@@ -967,8 +983,13 @@ export function EquationGame() {
       const dx = e.clientX - current.startX;
       const dy = e.clientY - current.startY;
       const moved = current.isDragging || Math.hypot(dx, dy) >= 8;
-      if (!current.isDragging && moved && current.sourceEl) {
-        current.sourceEl.style.visibility = "hidden";
+      if (!current.isDragging && moved) {
+        if (current.sourceEl) {
+          current.sourceEl.style.visibility = "hidden";
+        }
+        if (!mutedRef.current) {
+          playSound("/remove-effect.mp3", undefined, 0.5);
+        }
       }
       const fusionHover = moved
         ? computeFusionHover(equation, current.payload, e.clientX, e.clientY)
@@ -1024,6 +1045,9 @@ export function EquationGame() {
       }
       const outcome = computeDropOutcome(equation, current);
       if (outcome) {
+        if (outcome.ok && !mutedRef.current) {
+          playSound("/place-effect.mp3", undefined, 0.5);
+        }
         applyOutcome(outcome, payload.termId);
         return;
       }
@@ -1115,6 +1139,7 @@ export function EquationGame() {
     extraAnim = "",
     parentHoverId?: string,
     hasBracketAncestor = false,
+    inFraction = false,
   ) => {
     const showSign = idx > 0;
     if (t.kind === "const") {
@@ -1151,6 +1176,14 @@ export function EquationGame() {
       const isPlainOne = isOneF(bf);
       const showNumericFactor = !isNegOne && !isPlainOne;
       const innerBracketHoverId = `inner-bracket:${t.id}`;
+      const startExpansion = (e: React.PointerEvent) =>
+        startPointer(e, {
+          kind: "multiplier",
+          fromSide: sideName,
+          bracketId: t.id,
+          tex: fracToTex(bf, showSign),
+          tileColor: "#FBB04C",
+        });
       return (
         <span
           key={t.id}
@@ -1159,12 +1192,16 @@ export function EquationGame() {
           } ${extraAnim}`}
         >
           {(isNegOne || (isPlainOne && showSign)) && (
-            <span className="font-black text-[#303030]">
+            <span
+              className="font-black text-[#303030]"
+              onPointerDown={inFraction && isNegOne ? startExpansion : undefined}
+            >
               {isNegOne ? "−" : "+"}
             </span>
           )}
           {showNumericFactor && (
             <span
+              onPointerDown={inFraction ? startExpansion : undefined}
               className={`rounded-xl text-[#303030] transition-all duration-300 ease-out ${
                 showTileColors
                   ? "bg-[#FBB04C] px-3 py-1.5"
@@ -1208,7 +1245,7 @@ export function EquationGame() {
           >
             <MathTex tex="(" />
             {t.inner.map((innerT, i) =>
-              renderInnerTerm(innerT, i, sideName, "", innerBracketHoverId, true),
+              renderInnerTerm(innerT, i, sideName, "", innerBracketHoverId, true, inFraction),
             )}
             <MathTex tex=")" />
           </span>
@@ -1228,13 +1265,13 @@ export function EquationGame() {
           <span className="inline-flex flex-col items-center gap-1.5">
             <span className="flex flex-nowrap items-center justify-center gap-1">
               {t.num.map((nt, i) =>
-                renderInnerTerm(nt, i, sideName, "", parentHoverId, hasBracketAncestor),
+                renderInnerTerm(nt, i, sideName, "", parentHoverId, hasBracketAncestor, true),
               )}
             </span>
             <span className="h-0.5 w-full rounded-full bg-[#303030]" />
             <span className="flex flex-nowrap items-center justify-center gap-1">
               {t.den.map((dt, i) =>
-                renderInnerTerm(dt, i, sideName, "", parentHoverId, hasBracketAncestor),
+                renderInnerTerm(dt, i, sideName, "", parentHoverId, hasBracketAncestor, true),
               )}
             </span>
           </span>
@@ -1477,6 +1514,8 @@ export function EquationGame() {
                       sideName,
                       fusingAnimClass(nt.id),
                       fracHoverId,
+                      false,
+                      true,
                     ),
                   )}
             </div>
@@ -1522,7 +1561,7 @@ export function EquationGame() {
                 <MathTex tex={fracToTex(t.den[0].value, false)} />
               ) : (
                 t.den.map((dt, i) =>
-                  renderInnerTerm(dt, i, sideName, "", divHoverId),
+                  renderInnerTerm(dt, i, sideName, "", divHoverId, false, true),
                 )
               )}
               {tutorialTargets.has(

@@ -702,6 +702,21 @@ export function moveBracketOnlyAcrossEquals(
   return { ok: true, state: next }
 }
 
+function findContainingTermList(terms: Term[], id: string): Term[] | null {
+  for (const term of terms) {
+    if (term.id === id) return terms
+    if (term.kind === 'bracket') {
+      const found = findContainingTermList(term.inner, id)
+      if (found) return found
+    }
+    if (term.kind === 'fraction') {
+      const found = findContainingTermList(term.num, id) ?? findContainingTermList(term.den, id)
+      if (found) return found
+    }
+  }
+  return null
+}
+
 /** Expand a bracket by multiplying its factor into every inner term. */
 export function expandBracket(
   eq: EquationState,
@@ -709,16 +724,16 @@ export function expandBracket(
   bracketId: string,
 ): MoveOutcome {
   const next = cloneState(eq)
-  const side = next[sideName]
-  const idx = side.terms.findIndex((t) => t.id === bracketId)
-  if (idx === -1) return { ok: false, reason: 'Bracket not found.' }
-  const br = side.terms[idx]
+  const terms = findContainingTermList(next[sideName].terms, bracketId)
+  if (!terms) return { ok: false, reason: 'Bracket not found.' }
+  const idx = terms.findIndex((t) => t.id === bracketId)
+  const br = terms[idx]
   if (br.kind !== 'bracket') return { ok: false, reason: 'Not a bracket.' }
 
   const bf = bracketFactor(br)
   const expanded = br.inner.map((innerTerm) => scaleTerm(innerTerm, bf))
-  side.terms.splice(idx, 1, ...expanded)
-  side.terms = normalizeTerms(side.terms)
+  terms.splice(idx, 1, ...expanded)
+  terms.splice(0, terms.length, ...normalizeTerms(terms))
   return { ok: true, state: next }
 }
 
