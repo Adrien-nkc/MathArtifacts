@@ -765,6 +765,87 @@ export function distributeDivisor(
   return { ok: true, state: next }
 }
 
+/** True when a fraction's denominator click can split it into per-term fractions. */
+export function canSplitFraction(
+  eq: EquationState,
+  sideName: SideName,
+  fractionId: string,
+): boolean {
+  const side = eq[sideName]
+  const fr = side.terms.find(
+    (t) => t.id === fractionId && t.kind === 'fraction',
+  )
+  if (!fr || fr.kind !== 'fraction') return false
+  const denOnly = fr.den.length === 1 ? fr.den[0] : null
+  return (
+    fr.num.length >= 2 &&
+    denOnly !== null &&
+    denOnly.kind === 'const' &&
+    !isZeroF(denOnly.value)
+  )
+}
+
+/**
+ * Split (a + b)/k into a/k + b/k — one fraction per numerator term, keeping
+ * the denominator unreduced so the usual fusion pass can simplify each piece.
+ */
+export function splitFraction(
+  eq: EquationState,
+  sideName: SideName,
+  fractionId: string,
+): { ok: true; state: EquationState; splitIds: string[] } | MoveError {
+  const next = cloneState(eq)
+  const side = next[sideName]
+  const idx = side.terms.findIndex(
+    (t) => t.id === fractionId && t.kind === 'fraction',
+  )
+  if (idx === -1) return { ok: false, reason: 'Fraction not found.' }
+  const fr = side.terms[idx]
+  if (fr.kind !== 'fraction') return { ok: false, reason: 'Not a fraction.' }
+  if (fr.num.length < 2) {
+    return { ok: false, reason: 'Only a multi-term numerator can split.' }
+  }
+  const denOnly = fr.den.length === 1 ? fr.den[0] : null
+  if (
+    !denOnly ||
+    denOnly.kind !== 'const' ||
+    isZeroF(denOnly.value)
+  ) {
+    return { ok: false, reason: 'Can only split a constant divisor.' }
+  }
+
+  const fSign = fr.sign ?? 1
+  const pieces = fr.num.map((nt) => {
+    // Fold a negative numerator scalar into the piece sign so each split
+    // fraction renders canonically (−5/6, not + −5/6).
+    let sign: 1 | -1 = fSign
+    let numTerm = nt
+    if (nt.kind === 'const' && nt.value.n < 0) {
+      sign = (fSign * -1) as 1 | -1
+      numTerm = { ...nt, value: frac(-nt.value.n, nt.value.d) }
+    } else if (nt.kind === 'x' && nt.coeff.n < 0) {
+      sign = (fSign * -1) as 1 | -1
+      numTerm = { ...nt, coeff: frac(-nt.coeff.n, nt.coeff.d) }
+    }
+    return {
+      kind: 'fraction' as const,
+      id: uid('f'),
+      num: [numTerm],
+      den: [
+        {
+          kind: 'const' as const,
+          id: uid('c'),
+          value: { ...denOnly.value },
+        },
+      ],
+      sign,
+    }
+  })
+  side.terms.splice(idx, 1, ...pieces)
+  side.terms = normalizeTerms(side.terms)
+  return { ok: true, state: next, splitIds: pieces.map((p) => p.id) }
+}
+
 /** Tap like terms or common factor on a side to factorise / combine. */
 export function tapToFactoriseOrCombine(
   eq: EquationState,
@@ -821,6 +902,9 @@ export type FusionCandidate =
       kind: 'const' | 'x'
       firstId: string
       secondId: string
+      /** Set when the pair lives inside a fraction's numerator or denominator. */
+      fractionId?: string
+      part?: 'num' | 'den'
     }
   | {
       type: 'fraction'
@@ -848,12 +932,56 @@ export type FusionCandidate =
       fracId: string
     }
 
+/** Every numerator/denominator sum-list inside a side's terms, at any depth. */
+function fractionSumLists(
+  terms: Term[],
+): { list: Term[]; fractionId: string; part: 'num' | 'den' }[] {
+  const out: { list: Term[]; fractionId: string; part: 'num' | 'den' }[] = []
+  const walk = (ts: Term[]) => {
+    for (const t of ts) {
+      if (t.kind === 'fraction') {
+        out.push({ list: t.num, fractionId: t.id, part: 'num' })
+        out.push({ list: t.den, fractionId: t.id, part: 'den' })
+        walk(t.num)
+        walk(t.den)
+      } else if (t.kind === 'bracket') {
+        walk(t.inner)
+      }
+    }
+  }
+  walk(terms)
+  return out
+}
+
+/** Finds a term anywhere inside a side, including fraction num/den and bracket inner. */
+function findTermDeep(terms: Term[], id: string): Term | null {
+  for (const t of terms) {
+    if (t.id === id) return t
+    if (t.kind === 'bracket') {
+      const r = findTermDeep(t.inner, id)
+      if (r) return r
+    }
+    if (t.kind === 'fraction') {
+      const r = findTermDeep(t.num, id) ?? findTermDeep(t.den, id)
+      if (r) return r
+    }
+  }
+  return null
+}
+
 /** If t is a fraction equal to k*x (constant denominator, no constant part), return k. */
 function fractionXOnlyCoeff(t: Term): Frac | null {
   if (t.kind !== 'fraction') return null
   const fl = evalLinear([t])
   if (!fl || isZeroF(fl.a) || !isZeroF(fl.b)) return null
   return fl.a
+}
+
+/** Scalar a single-term numerator contributes when checking fraction reducibility. */
+function fractionNumScalar(t: Term): Frac | null {
+  if (t.kind === 'const') return t.value
+  if (t.kind === 'x') return t.coeff
+  return null
 }
 
 export function findFusionCandidate(eq: EquationState): FusionCandidate | null {
@@ -897,14 +1025,14 @@ export function findFusionCandidate(eq: EquationState): FusionCandidate | null {
       if (
         t.kind !== 'fraction' ||
         t.num.length !== 1 ||
-        t.num[0].kind !== 'const' ||
         t.den.length !== 1 ||
         t.den[0].kind !== 'const' ||
         isZeroF(t.den[0].value)
       ) {
         return false
       }
-      const num = t.num[0].value
+      const num = fractionNumScalar(t.num[0])
+      if (!num) return false
       const den = t.den[0].value
       // Already-reduced plain fractions (e.g. 1/2) must not fuse on their own,
       // unless both numerator and denominator are negative (e.g. -13/-2 -> 13/2).
@@ -933,6 +1061,34 @@ export function findFusionCandidate(eq: EquationState): FusionCandidate | null {
         bracketId: productBracket.id,
         firstId: productBracket.factors[0].id,
         secondId: productBracket.factors[1].id,
+      }
+    }
+    // Like terms inside a fraction's numerator or denominator fuse with the
+    // same rules as top-level terms — never across the fraction bar.
+    for (const { list, fractionId, part } of fractionSumLists(side.terms)) {
+      const consts = list.filter((t) => t.kind === 'const')
+      if (consts.length >= 2) {
+        return {
+          type: 'pair',
+          side: sideName,
+          kind: 'const',
+          firstId: consts[0].id,
+          secondId: consts[1].id,
+          fractionId,
+          part,
+        }
+      }
+      const xs = list.filter((t) => t.kind === 'x')
+      if (xs.length >= 2) {
+        return {
+          type: 'pair',
+          side: sideName,
+          kind: 'x',
+          firstId: xs[0].id,
+          secondId: xs[1].id,
+          fractionId,
+          part,
+        }
       }
     }
   }
@@ -1032,14 +1188,27 @@ export function applyFusion(
   if (candidate.type === 'pair') {
     const next = cloneState(eq)
     const side = next[candidate.side]
-    const i1 = side.terms.findIndex((t) => t.id === candidate.firstId)
-    const i2 = side.terms.findIndex((t) => t.id === candidate.secondId)
+    // Pairs inside a fraction fuse within that numerator or denominator only.
+    let terms: Term[]
+    let fraction: Term | null = null
+    if (candidate.fractionId) {
+      const fr = findTermDeep(side.terms, candidate.fractionId)
+      if (!fr || fr.kind !== 'fraction') {
+        return { ok: false, reason: 'Fraction not found.' }
+      }
+      fraction = fr
+      terms = candidate.part === 'den' ? fr.den : fr.num
+    } else {
+      terms = side.terms
+    }
+    const i1 = terms.findIndex((t) => t.id === candidate.firstId)
+    const i2 = terms.findIndex((t) => t.id === candidate.secondId)
     if (i1 === -1 || i2 === -1 || i1 === i2) {
       return { ok: false, reason: 'No like terms to fuse.' }
     }
 
-    const t1 = side.terms[i1]
-    const t2 = side.terms[i2]
+    const t1 = terms[i1]
+    const t2 = terms[i2]
 
     let fused: Term
     if (candidate.kind === 'const' && t1.kind === 'const' && t2.kind === 'const') {
@@ -1053,10 +1222,18 @@ export function applyFusion(
     // Remove the higher index first so the lower index stays valid,
     // then replace the lower one — both originals must be gone.
     const [lo, hi] = i1 < i2 ? [i1, i2] : [i2, i1]
-    side.terms.splice(hi, 1)
-    side.terms.splice(lo, 1, fused)
-    side.terms = normalizeTerms(side.terms)
-    const resultId = side.terms.find((t) => t.id === fused.id)?.id ?? side.terms[0].id
+    terms.splice(hi, 1)
+    terms.splice(lo, 1, fused)
+    if (fraction && fraction.kind === 'fraction') {
+      if (candidate.part === 'den') {
+        fraction.den = normalizeTerms(fraction.den)
+      } else {
+        fraction.num = normalizeTerms(fraction.num)
+      }
+    } else {
+      side.terms = normalizeTerms(side.terms)
+    }
+    const resultId = terms.find((t) => t.id === fused.id)?.id ?? terms[0].id
     return { ok: true, state: next, resultId }
   }
 
@@ -1278,6 +1455,51 @@ export function manualFusionCheck(
           firstId: t1.id,
           secondId: t2.id,
         },
+      }
+    }
+    if (
+      (t1.kind === 'const' && t2.kind === 'x') ||
+      (t1.kind === 'x' && t2.kind === 'const')
+    ) {
+      return { ok: false, reason: 'A number and an x term cannot fuse.' }
+    }
+    return { ok: false, reason: 'Only numbers or x terms can fuse here.' }
+  }
+
+  // Like terms within the same numerator or the same denominator fuse;
+  // numerator and denominator never fuse with each other here.
+  const samePart =
+    (dragged.role === 'num' && target.role === 'num') ||
+    (dragged.role === 'den' && target.role === 'den')
+  if (samePart) {
+    if (dragged.fractionId !== target.fractionId) {
+      return { ok: false, reason: 'Those belong to different fractions.' }
+    }
+    const fr = findTermDeep(eq[side].terms, dragged.fractionId ?? '')
+    if (!fr || fr.kind !== 'fraction') {
+      return { ok: false, reason: 'Fraction not found.' }
+    }
+    const list = dragged.role === 'num' ? fr.num : fr.den
+    const t1 = list.find((t) => t.id === dragged.termId)
+    const t2 = list.find((t) => t.id === target.termId)
+    if (!t1 || !t2) return { ok: false, reason: 'Term not found.' }
+    const part = dragged.role as 'num' | 'den'
+    const loc = {
+      type: 'pair' as const,
+      side,
+      fractionId: fr.id,
+      part,
+    }
+    if (t1.kind === 'const' && t2.kind === 'const') {
+      return {
+        ok: true,
+        candidate: { ...loc, kind: 'const', firstId: t1.id, secondId: t2.id },
+      }
+    }
+    if (t1.kind === 'x' && t2.kind === 'x') {
+      return {
+        ok: true,
+        candidate: { ...loc, kind: 'x', firstId: t1.id, secondId: t2.id },
       }
     }
     if (

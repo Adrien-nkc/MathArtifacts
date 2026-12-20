@@ -19,6 +19,7 @@ import { cloneDragTile, hideDragSource } from "./dragVisuals";
 import {
   applyFusion,
   bracketFactor,
+  canSplitFraction,
   checkSolvedSide,
   cloneState,
   distributeDivisor,
@@ -36,6 +37,7 @@ import {
   moveTermAcrossEquals,
   negateEquationSides,
   parseLatexEquation,
+  splitFraction,
   swapEquationSides,
   tapToFactoriseOrCombine,
   type EquationState,
@@ -153,12 +155,8 @@ function payloadTermRef(
     return null;
   }
   if (payload.kind === "numterm" && payload.termId && payload.fractionId) {
-    return {
-      side: payload.fromSide,
-      role: "num",
-      termId: payload.termId,
-      fractionId: payload.fractionId,
-    };
+    const loc = locateTerm(eq, payload.termId);
+    return loc && loc.fractionId === payload.fractionId ? loc : null;
   }
   return null;
 }
@@ -556,6 +554,13 @@ export function EquationGame() {
   const [counterClear, setCounterClear] = useState(true);
   const [fusionNonce, setFusionNonce] = useState(0);
   const [fusionPending, setFusionPending] = useState(false);
+  const [splitting, setSplitting] = useState(false);
+  const [splitHint, setSplitHint] = useState<{ x: number; y: number } | null>(
+    null,
+  );
+  const [splitAnim, setSplitAnim] = useState<
+    Record<string, { x: number; d: number }>
+  >({});
   const [showTileColors, setShowTileColors] = useState(true);
   const [termColors, setTermColors] = useState({
     const: "#FBB04C",
@@ -636,6 +641,10 @@ export function EquationGame() {
   const pendingMoveRef = useRef(false);
   const manualFusionRef = useRef<FusionCandidate | null>(null);
   const manualPreStatsRef = useRef<GameStats | null>(null);
+  const splitActiveRef = useRef(false);
+  const splitClearTimerRef = useRef<number | null>(null);
+  const splitFailsafeRef = useRef<number | null>(null);
+  const splitBubbleRef = useRef<HTMLDivElement | null>(null);
   const justSwappedRef = useRef(false);
   const negateOnRef = useRef(false);
   const statsRef = useRef(stats);
@@ -738,8 +747,82 @@ export function EquationGame() {
     [fusing, swapping, fusionPending, stats],
   );
 
+  // Click-to-split: (a + b)/k -> a/k + b/k, then the normal fusion pass
+  // simplifies each piece. Counts as one move; input stays blocked until the
+  // split animation and every resulting fusion have finished.
+  const startSplit = useCallback(
+    (side: SideName, fractionId: string) => {
+      if (
+        splitting ||
+        fusing !== null ||
+        swapping ||
+        fusionPending ||
+        drag?.isDragging
+      )
+        return;
+      const res = splitFraction(equation, side, fractionId);
+      if (!res.ok) {
+        showWarning(res.reason);
+        return;
+      }
+      const checked = guardSolutionPreserved(equation, {
+        ok: true,
+        state: res.state,
+      });
+      if (!checked.ok) {
+        showWarning(checked.reason);
+        return;
+      }
+      // Pieces start nearer the middle and slide outward, staggered.
+      const mid = (res.splitIds.length - 1) / 2;
+      const anim: Record<string, { x: number; d: number }> = {};
+      res.splitIds.forEach((id, i) => {
+        anim[id] = { x: Math.round((i - mid) * -30), d: i * 70 };
+      });
+      setSplitAnim(anim);
+      window.setTimeout(() => setSplitAnim({}), 950);
+      splitActiveRef.current = true;
+      setSplitting(true);
+      // Failsafe: never leave input blocked if the sequence stalls.
+      if (splitFailsafeRef.current) {
+        window.clearTimeout(splitFailsafeRef.current);
+      }
+      splitFailsafeRef.current = window.setTimeout(() => {
+        splitFailsafeRef.current = null;
+        splitActiveRef.current = false;
+        setSplitting(false);
+      }, 8000);
+      setSplitHint(null);
+      setHistory((prev) => [...prev, { state: equation, stats }]);
+      setEquation(checked.state);
+      setStats((s) => statsAfterMove(s));
+      setHasMoved(true);
+      setWarning(null);
+      pendingMoveRef.current = true;
+      if (!mutedRef.current) {
+        playSound("/place-effect.mp3", undefined, 0.5);
+      }
+    },
+    [
+      equation,
+      splitting,
+      fusing,
+      swapping,
+      fusionPending,
+      drag?.isDragging,
+      stats,
+      showWarning,
+    ],
+  );
+
   const handleSwapSides = () => {
-    if (drag?.isDragging || fusing !== null || swapping || fusionPending)
+    if (
+      drag?.isDragging ||
+      fusing !== null ||
+      swapping ||
+      fusionPending ||
+      splitting
+    )
       return;
     const leftRect = leftSideRef.current?.getBoundingClientRect();
     const rightRect = rightSideRef.current?.getBoundingClientRect();
@@ -773,7 +856,13 @@ export function EquationGame() {
   };
 
   const handleNegateSides = () => {
-    if (drag?.isDragging || fusing !== null || swapping || fusionPending)
+    if (
+      drag?.isDragging ||
+      fusing !== null ||
+      swapping ||
+      fusionPending ||
+      splitting
+    )
       return;
     // x(-1) toggles the sign of both sides: pressing again un-negates,
     // regardless of any swaps or moves in between.
@@ -932,6 +1021,18 @@ export function EquationGame() {
     manualFusionRef.current = null;
     manualPreStatsRef.current = null;
     setFusionPending(false);
+    splitActiveRef.current = false;
+    if (splitClearTimerRef.current) {
+      window.clearTimeout(splitClearTimerRef.current);
+      splitClearTimerRef.current = null;
+    }
+    if (splitFailsafeRef.current) {
+      window.clearTimeout(splitFailsafeRef.current);
+      splitFailsafeRef.current = null;
+    }
+    setSplitting(false);
+    setSplitHint(null);
+    setSplitAnim({});
   };
 
   // 1-second wait, then 1.38s 5-stage magnetic fusion animation, then reveal (only after a player move)
@@ -947,6 +1048,22 @@ export function EquationGame() {
     if (manual) setFusionPending(false);
     if (!candidate) {
       setFusing(null);
+      // A split sequence ends once no fusion candidate remains; keep input
+      // blocked until the slide-apart animation has finished playing.
+      if (splitActiveRef.current) {
+        splitActiveRef.current = false;
+        if (splitClearTimerRef.current) {
+          window.clearTimeout(splitClearTimerRef.current);
+        }
+        splitClearTimerRef.current = window.setTimeout(() => {
+          splitClearTimerRef.current = null;
+          if (splitFailsafeRef.current) {
+            window.clearTimeout(splitFailsafeRef.current);
+            splitFailsafeRef.current = null;
+          }
+          setSplitting(false);
+        }, 600);
+      }
       if (pendingMoveRef.current) {
         pendingMoveRef.current = false;
         setStats((s) => statsAfterMoveWithoutFusion(s));
@@ -1088,9 +1205,15 @@ export function EquationGame() {
       // Tap gesture (did not drag)
       if (!isDragging) {
         if (payload.kind === "divisor" && payload.fractionId) {
-          applyOutcome(
-            distributeDivisor(equation, payload.fromSide, payload.fractionId),
-          );
+          if (
+            canSplitFraction(equation, payload.fromSide, payload.fractionId)
+          ) {
+            startSplit(payload.fromSide, payload.fractionId);
+          } else {
+            applyOutcome(
+              distributeDivisor(equation, payload.fromSide, payload.fractionId),
+            );
+          }
         } else if (payload.kind === "term" && payload.termId) {
           applyOutcome(
             tapToFactoriseOrCombine(equation, payload.fromSide, payload.termId),
@@ -1132,11 +1255,24 @@ export function EquationGame() {
       window.removeEventListener("pointerup", handleUp);
       window.removeEventListener("pointercancel", clearDrag);
     };
-  }, [drag !== null, equation, applyOutcome, startManualFusion, showWarning]);
+  }, [
+    drag !== null,
+    equation,
+    applyOutcome,
+    startManualFusion,
+    startSplit,
+    showWarning,
+  ]);
 
   const startPointer = (e: React.PointerEvent, payload: DragPayload) => {
     e.stopPropagation();
-    if (solvedValue !== null || swapping || fusionPending || fusing !== null)
+    if (
+      solvedValue !== null ||
+      swapping ||
+      fusionPending ||
+      fusing !== null ||
+      splitting
+    )
       return;
     const eqRect = equalsRef.current?.getBoundingClientRect();
     const equalsX = eqRect ? eqRect.left + eqRect.width / 2 : null;
@@ -1210,33 +1346,56 @@ export function EquationGame() {
     parentHoverId?: string,
     hasBracketAncestor = false,
     inFraction = false,
+    fusionFracId?: string,
   ) => {
     const showSign = idx > 0;
-    if (t.kind === "const") {
+    if (t.kind === "const" || t.kind === "x") {
+      const isX = t.kind === "x";
+      const tex =
+        t.kind === "x"
+          ? xToTex(t.coeff, showSign)
+          : fracToTex(t.value, showSign);
+      const cls = `rounded-xl text-[#303030] transition-all duration-300 ease-out ${
+        showTileColors
+          ? isX
+            ? "bg-[var(--tile-x)] px-3 py-1.5"
+            : "bg-[var(--tile-const)] px-3 py-1.5"
+          : "bg-transparent px-0.5 py-0.5"
+      } ${extraAnim}`;
+      if (fusionFracId) {
+        return (
+          <span
+            key={t.id}
+            data-fid={t.id}
+            data-ftile=""
+            onPointerEnter={(e) => {
+              e.stopPropagation();
+              setHoveredTarget(`ftile:${t.id}`);
+            }}
+            onPointerLeave={(e) => {
+              e.stopPropagation();
+              setHoveredTarget(parentHoverId ?? null);
+            }}
+            onPointerDown={(e) => {
+              e.stopPropagation();
+              startPointer(e, {
+                kind: "numterm",
+                fromSide: sideName,
+                fractionId: fusionFracId,
+                termId: t.id,
+                tex,
+                tileColor: isX ? "#FF8B7B" : "#FBB04C",
+              });
+            }}
+            className={`touch-none cursor-grab hover:ring-4 hover:ring-[#303030] ${cls} ${fuseHoverRing(t.id)}`}
+          >
+            <MathTex tex={tex} />
+          </span>
+        );
+      }
       return (
-        <span
-          key={t.id}
-          className={`rounded-xl text-[#303030] transition-all duration-300 ease-out ${
-            showTileColors
-              ? "bg-[var(--tile-const)] px-3 py-1.5"
-              : "bg-transparent px-0.5 py-0.5"
-          } ${extraAnim}`}
-        >
-          <MathTex tex={fracToTex(t.value, showSign)} />
-        </span>
-      );
-    }
-    if (t.kind === "x") {
-      return (
-        <span
-          key={t.id}
-          className={`rounded-xl text-[#303030] transition-all duration-300 ease-out ${
-            showTileColors
-              ? "bg-[var(--tile-x)] px-3 py-1.5"
-              : "bg-transparent px-0.5 py-0.5"
-          } ${extraAnim}`}
-        >
-          <MathTex tex={xToTex(t.coeff, showSign)} />
+        <span key={t.id} className={cls}>
+          <MathTex tex={tex} />
         </span>
       );
     }
@@ -1350,13 +1509,31 @@ export function EquationGame() {
           <span className="inline-flex flex-col items-center gap-1.5">
             <span className="flex flex-nowrap items-center justify-center gap-1">
               {t.num.map((nt, i) =>
-                renderInnerTerm(nt, i, sideName, "", parentHoverId, hasBracketAncestor, true),
+                renderInnerTerm(
+                  nt,
+                  i,
+                  sideName,
+                  fusingAnimClass(nt.id),
+                  parentHoverId,
+                  hasBracketAncestor,
+                  true,
+                  t.id,
+                ),
               )}
             </span>
             <span className="h-0.5 w-full rounded-full bg-[#303030]" />
             <span className="flex flex-nowrap items-center justify-center gap-1">
               {t.den.map((dt, i) =>
-                renderInnerTerm(dt, i, sideName, "", parentHoverId, hasBracketAncestor, true),
+                renderInnerTerm(
+                  dt,
+                  i,
+                  sideName,
+                  fusingAnimClass(dt.id),
+                  parentHoverId,
+                  hasBracketAncestor,
+                  true,
+                  t.id,
+                ),
               )}
             </span>
           </span>
@@ -1521,13 +1698,19 @@ export function EquationGame() {
       const numDraggable =
         t.num.length === 1 &&
         (t.num[0].kind === "const" || t.num[0].kind === "x");
+      const denCanSplit = canSplitFraction(equation, sideName, t.id);
 
       return (
         <div
           key={t.id}
-          onPointerEnter={(e) => {
+          onPointerOver={(e) => {
             e.stopPropagation();
-            setHoveredTarget(fracHoverId);
+            // Only the innermost hovered tile may be outlined: inner fusion
+            // tiles (data-ftile) manage their own hover and suppress this.
+            const target = e.target as HTMLElement;
+            if (!target.closest("[data-ftile]")) {
+              setHoveredTarget(fracHoverId);
+            }
           }}
           onPointerLeave={() => setHoveredTarget(null)}
           onPointerDown={(e) => {
@@ -1547,7 +1730,17 @@ export function EquationGame() {
               : "gap-1 bg-transparent p-1 sm:p-1.5"
           } ${fusingAnimClass(t.id)} ${
             hoveredTarget === fracHoverId ? "ring-4 ring-[#303030]" : ""
-          } ${shakeThis ? "scale-95 opacity-70" : ""}`}
+          } ${shakeThis ? "scale-95 opacity-70" : ""} ${
+            splitAnim[t.id] ? "anim-split-piece" : ""
+          }`}
+          style={
+            splitAnim[t.id]
+              ? ({
+                  "--split-x": `${splitAnim[t.id].x}px`,
+                  "--split-d": `${splitAnim[t.id].d}ms`,
+                } as React.CSSProperties)
+              : undefined
+          }
         >
           {showFracPrefix && (
             <span className="text-3xl font-black text-[#303030] sm:text-5xl">
@@ -1562,6 +1755,15 @@ export function EquationGame() {
                       key={nt.id}
                       type="button"
                       data-fid={nt.id}
+                      data-ftile=""
+                      onPointerEnter={(e) => {
+                        e.stopPropagation();
+                        setHoveredTarget(`ftile:${nt.id}`);
+                      }}
+                      onPointerLeave={(e) => {
+                        e.stopPropagation();
+                        setHoveredTarget(fracHoverId);
+                      }}
                       onPointerDown={(e) => {
                         e.stopPropagation();
                         startPointer(e, {
@@ -1604,6 +1806,7 @@ export function EquationGame() {
                       fracHoverId,
                       false,
                       true,
+                      t.id,
                     ),
                   )}
             </div>
@@ -1611,17 +1814,26 @@ export function EquationGame() {
             <button
               type="button"
               data-fid={isSimpleDenConst ? t.den[0].id : undefined}
+              data-ftile=""
               onPointerEnter={(e) => {
                 e.stopPropagation();
                 setHoveredTarget(divHoverId);
+                if (denCanSplit) {
+                  setSplitHint({ x: e.clientX, y: e.clientY });
+                }
+              }}
+              onPointerMove={(e) => {
+                if (splitHint) positionSplitBubble(e.clientX, e.clientY);
               }}
               onPointerLeave={(e) => {
                 e.stopPropagation();
                 setHoveredTarget(fracHoverId);
+                setSplitHint(null);
               }}
               onPointerDown={(e) => {
                 e.stopPropagation();
                 setHoveredTarget(divHoverId);
+                setSplitHint(null);
                 startPointer(e, {
                   kind: "divisor",
                   fromSide: sideName,
@@ -1631,7 +1843,11 @@ export function EquationGame() {
                   tileColor: "#FBB04C",
                 });
               }}
-              className={`relative touch-none flex cursor-grab flex-nowrap items-center justify-center rounded-2xl text-2xl font-bold text-[#303030] transition-all duration-300 ease-out active:cursor-grabbing sm:text-4xl ${
+              className={`relative touch-none flex ${
+                denCanSplit ? "cursor-pointer" : "cursor-grab"
+              } flex-nowrap items-center justify-center rounded-2xl text-2xl font-bold text-[#303030] transition-all duration-300 ease-out ${
+                denCanSplit ? "" : "active:cursor-grabbing"
+              } sm:text-4xl ${
                 isSimpleDenConst
                   ? `${showTileColors ? "gap-1.5 px-4 py-2 sm:px-5 sm:py-2.5" : "gap-0.5 px-1 py-0.5 sm:px-1.5 sm:py-1"} ${
                       denFusing
@@ -1650,7 +1866,15 @@ export function EquationGame() {
                 <MathTex tex={fracToTex(t.den[0].value, false)} />
               ) : (
                 t.den.map((dt, i) =>
-                  renderInnerTerm(dt, i, sideName, "", divHoverId, false, true),
+                  renderInnerTerm(
+                    dt,
+                    i,
+                    sideName,
+                    fusingAnimClass(dt.id),
+                    divHoverId,
+                    false,
+                    true,
+                  ),
                 )
               )}
               {tutorialTargets.has(
@@ -1832,6 +2056,16 @@ export function EquationGame() {
     drag?.fusionHover?.candidate && drag.fusionHover.targetId === id
       ? "ring-4 ring-[#7482C4] ring-offset-2 ring-offset-[#F9EFE3]"
       : "";
+
+  // Position the "Click to split" bubble next to the cursor, clamped on-screen.
+  const positionSplitBubble = (x: number, y: number) => {
+    const el = splitBubbleRef.current;
+    if (!el) return;
+    const w = el.offsetWidth || 170;
+    const h = el.offsetHeight || 64;
+    el.style.left = `${Math.min(Math.max(8, x + 14), window.innerWidth - w - 8)}px`;
+    el.style.top = `${Math.min(Math.max(8, y - h - 12), window.innerHeight - h - 8)}px`;
+  };
 
   const renderSide = (
     side: Side,
@@ -2107,7 +2341,7 @@ export function EquationGame() {
             <div className="flex items-center gap-2">
               <button
                 type="button"
-                disabled={history.length === 0 || swapping}
+                disabled={history.length === 0 || swapping || splitting}
                 onClick={handleUndo}
                 className="cursor-pointer bg-transparent px-3 py-2 text-sm font-bold text-[#303030] transition-transform duration-150 ease-in hover:scale-105 disabled:cursor-not-allowed disabled:opacity-35 disabled:hover:scale-100"
               >
@@ -2115,7 +2349,7 @@ export function EquationGame() {
               </button>
               <button
                 type="button"
-                disabled={swapping}
+                disabled={swapping || splitting}
                 onClick={handleReset}
                 className="cursor-pointer bg-transparent px-3 py-2 text-sm font-bold text-[#303030] transition-transform duration-150 ease-in hover:scale-105 disabled:cursor-not-allowed disabled:opacity-35 disabled:hover:scale-100"
               >
@@ -2646,6 +2880,39 @@ export function EquationGame() {
           )}
         </footer>
       )}
+
+      {/* "Click to split" hint bubble said by the cat; follows the cursor */}
+      {splitHint &&
+        !drag &&
+        !fusing &&
+        !swapping &&
+        !splitting &&
+        solvedValue === null &&
+        createPortal(
+          <div
+            ref={splitBubbleRef}
+            className="pointer-events-none fixed z-[130]"
+            style={{
+              left: Math.min(
+                Math.max(8, splitHint.x + 14),
+                window.innerWidth - 190,
+              ),
+              top: Math.min(
+                Math.max(8, splitHint.y - 76),
+                window.innerHeight - 84,
+              ),
+            }}
+          >
+            <div className="flex items-end gap-1.5">
+              <PixelCat className="h-9 w-11 shrink-0" />
+              <div className="relative rounded-xl border-2 border-[#303030] bg-[#FFF8F0] px-3 py-1.5 text-xs font-bold text-[#303030]">
+                Click to split
+                <span className="absolute -left-1.5 bottom-2.5 h-2.5 w-2.5 rotate-45 border-b-2 border-l-2 border-[#303030] bg-[#FFF8F0]" />
+              </div>
+            </div>
+          </div>,
+          document.body,
+        )}
 
       {/* Equation colour settings menu */}
       {settingsOpen &&

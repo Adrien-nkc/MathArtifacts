@@ -10,6 +10,7 @@ function assertOk(cond: boolean, msg: string) {
 import {
   applyFusion,
   bracketFactor,
+  canSplitFraction,
   checkSolvedSide,
   cloneState,
   distributeDivisor,
@@ -28,6 +29,7 @@ import {
   negateEquationSides,
   parseLatexEquation,
   solveLinearEquation,
+  splitFraction,
   swapEquationSides,
   type EquationState,
   type Term,
@@ -1020,6 +1022,155 @@ runTest('34. Expand 3(2x - 5) in a numerator while keeping the fraction and othe
   assertEqual(JSON.stringify(result.state.left.terms.slice(1)), JSON.stringify(eq.left.terms.slice(1)))
   assertEqual(JSON.stringify(result.state.right), JSON.stringify(eq.right))
   assertEqual(JSON.stringify(result.state.restrictions), JSON.stringify(eq.restrictions))
+})
+
+// Test 35: like terms inside a fraction numerator fuse after expanding a bracket
+runTest('35. \\frac{2(x-1)+4}{3} = x - 2: expand then fuse -2 + 4 inside the numerator', () => {
+  const parsed = parseLatexEquation('\\frac{2(x-1)+4}{3} = x - 2')
+  assertEqual(parsed.ok, true)
+  if (!parsed.ok) return
+  const eq = parsed.state
+
+  const [fraction] = eq.left.terms
+  if (fraction.kind !== 'fraction') throw new Error('Expected a fraction')
+  const [bracket] = fraction.num
+  assertEqual(bracket.kind, 'bracket')
+
+  const expandedRes = guardSolutionPreserved(
+    eq,
+    expandBracket(eq, 'left', bracket.id),
+  )
+  if (!expandedRes.ok) throw new Error(expandedRes.reason)
+  const expanded = expandedRes.state
+
+  // The expanded numerator must show the unsimplified step: 2x - 2 + 4
+  const [ef] = expanded.left.terms
+  if (ef.kind !== 'fraction') throw new Error('Expected the numerator to stay in its fraction')
+  assertEqual(ef.num.map(formatTerm).join(' '), '2x - 2 + 4')
+  assertEqual(JSON.stringify(ef.den), JSON.stringify(fraction.den))
+
+  // Typed/expanded state may sit unfused until a move happens; the candidate
+  // must be found inside the numerator, not at the top level.
+  const cand = findFusionCandidate(expanded)
+  assertOk(cand !== null, 'expected a fusion candidate inside the numerator')
+  if (!cand) return
+  assertEqual(cand.type, 'pair')
+  if (cand.type !== 'pair') return
+  assertEqual(cand.fractionId, ef.id)
+  assertEqual(cand.part, 'num')
+  assertEqual(cand.kind, 'const')
+
+  const fused = applyFusion(expanded, cand)
+  assertEqual(fused.ok, true)
+  if (!fused.ok) return
+  const [ff] = fused.state.left.terms
+  if (ff.kind !== 'fraction') throw new Error('Expected the result to stay a fraction')
+  assertEqual(ff.num.map(formatTerm).join(' '), '2x + 2')
+  assertEqual(ff.den.map(formatTerm).join(' '), '3')
+
+  // Manual fusion must give the same result, in either drag direction.
+  const neg2 = ef.num.find((t) => t.kind === 'const' && t.value.n === -2)!
+  const plus4 = ef.num.find((t) => t.kind === 'const' && t.value.n === 4)!
+  for (const [dragged, target] of [
+    [neg2, plus4],
+    [plus4, neg2],
+  ] as const) {
+    const check = manualFusionCheck(
+      expanded,
+      locateTerm(expanded, dragged.id)!,
+      locateTerm(expanded, target.id)!,
+    )
+    assertEqual(check.ok, true, 'numerator like terms must fuse manually')
+    if (!check.ok) continue
+    assertEqual(check.candidate.type, 'pair')
+    if (check.candidate.type !== 'pair') continue
+    assertEqual(check.candidate.fractionId, ef.id)
+    assertEqual(check.candidate.part, 'num')
+    const applied = applyFusion(expanded, check.candidate)
+    assertEqual(applied.ok, true)
+    if (applied.ok) {
+      const [mf] = applied.state.left.terms
+      if (mf.kind !== 'fraction') throw new Error('Expected the result to stay a fraction')
+      assertEqual(mf.num.map(formatTerm).join(' '), '2x + 2')
+    }
+  }
+
+  // The solution must be unchanged by the fusion.
+  const solBefore = solveLinearEquation(expanded)
+  const solAfter = solveLinearEquation(fused.state)
+  assertOk(solBefore !== null && solAfter !== null, 'both states must be solvable')
+  assertOk(eqF(solBefore!, solAfter!), 'fusion must preserve the solution')
+})
+
+// Test 36: click-to-split — (4x+5)/6 -> 4x/6 + 5/6 -> (2/3)x + 5/6
+runTest('36. x = \\frac{4x+5}{6}: splitFraction splits, fusion reduces each piece', () => {
+  const parsed = parseLatexEquation('x = \\frac{4x+5}{6}')
+  assertEqual(parsed.ok, true)
+  if (!parsed.ok) return
+  const eq = parsed.state
+  const solBefore = solveLinearEquation(eq)
+  assertOk(solBefore !== null && eqF(solBefore, frac(5, 2)), 'expected x = 5/2')
+
+  const fr = eq.right.terms.find((t) => t.kind === 'fraction')
+  assertOk(fr !== undefined && fr.kind === 'fraction', 'expected a fraction')
+  if (!fr || fr.kind !== 'fraction') return
+
+  // Legality: multi-term numerator over a single nonzero constant denominator
+  assertEqual(canSplitFraction(eq, 'right', fr.id), true)
+  const single = parseLatexEquation('x = \\frac{4x}{6}')
+  assertEqual(single.ok, true)
+  if (single.ok) {
+    const sFr = single.state.right.terms.find((t) => t.kind === 'fraction')
+    assertOk(sFr !== undefined, 'expected a fraction')
+    if (sFr) {
+      assertEqual(canSplitFraction(single.state, 'right', sFr.id), false)
+    }
+  }
+
+  // Split keeps the denominator unreduced: two fractions, 4x/6 and 5/6
+  const split = splitFraction(eq, 'right', fr.id)
+  assertEqual(split.ok, true)
+  if (!split.ok) return
+  assertEqual(split.state.right.terms.length, 2)
+  const [f1, f2] = split.state.right.terms
+  assertEqual(f1.kind, 'fraction')
+  assertEqual(f2.kind, 'fraction')
+  if (f1.kind !== 'fraction' || f2.kind !== 'fraction') return
+  assertEqual(f1.num.length, 1)
+  assertEqual(f1.num[0].kind, 'x')
+  assertEqual(f1.den.length, 1)
+  assertEqual(f1.den[0].kind, 'const')
+  if (f1.den[0].kind === 'const') {
+    assertEqual(f1.den[0].value.n, 6)
+  }
+  assertEqual(f2.num.length, 1)
+  assertEqual(f2.num[0].kind, 'const')
+
+  // Solution is preserved by the split itself
+  const checked = guardSolutionPreserved(eq, { ok: true, state: split.state })
+  assertEqual(checked.ok, true)
+
+  // Auto-fusion then reduces 4x/6 -> (2/3)x; 5/6 is already reduced
+  const cand = findFusionCandidate(split.state)
+  assertOk(cand !== null, 'expected a reducible fraction candidate')
+  if (!cand) return
+  assertEqual(cand.type, 'fraction')
+  const fused = applyFusion(split.state, cand)
+  assertEqual(fused.ok, true)
+  if (!fused.ok) return
+  assertEqual(fused.state.right.terms.length, 2)
+  const [r1, r2] = fused.state.right.terms
+  assertEqual(r1.kind, 'x')
+  if (r1.kind === 'x') {
+    assertEqual(r1.coeff.n, 2)
+    assertEqual(r1.coeff.d, 3)
+  }
+  assertEqual(r2.kind, 'fraction')
+  // Nothing left to fuse
+  assertEqual(findFusionCandidate(fused.state), null)
+  const solAfter = solveLinearEquation(fused.state)
+  assertOk(solAfter !== null && solBefore !== null, 'both states solvable')
+  assertOk(eqF(solBefore!, solAfter!), 'split + fuse must preserve the solution')
 })
 
 runTest('A floating tile keeps the font and display of its source in a fraction', () => {
