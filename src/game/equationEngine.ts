@@ -70,7 +70,27 @@ export type Term =
   | { kind: 'const'; id: string; value: Frac }
   | { kind: 'x'; id: string; coeff: Frac }
   | { kind: 'bracket'; id: string; factors: FactorItem[]; inner: Term[] }
-  | { kind: 'fraction'; id: string; num: Term[]; den: Term[]; sign?: 1 | -1 }
+  | {
+      kind: 'fraction'
+      id: string
+      num: Term[]
+      den: Term[]
+      sign?: 1 | -1
+      /** True for pieces produced by click-to-split so they always render as single tiles (including after Undo). */
+      splitPiece?: true
+    }
+
+/** True when a fraction term should render as a single coral/orange split tile. */
+export function isSplitFractionTile(t: Term): boolean {
+  return (
+    t.kind === 'fraction' &&
+    t.splitPiece === true &&
+    t.num.length === 1 &&
+    t.den.length === 1 &&
+    t.den[0].kind === 'const' &&
+    (t.num[0].kind === 'const' || t.num[0].kind === 'x')
+  )
+}
 
 export function bracketFactor(br: Extract<Term, { kind: 'bracket' }>): Frac {
   return br.factors.reduce((acc, f) => mulF(acc, f.value), frac(1))
@@ -452,6 +472,50 @@ function multiplySideByTerms(side: Side, multTerms: Term[]): Side {
 
 // --- Moves ---
 
+function explainBlockedInnerMove(terms: Term[], termId: string): string | null {
+  const walk = (
+    list: Term[],
+    enclosingBracket: Extract<Term, { kind: 'bracket' }> | null,
+    enclosingFrac: { fr: Extract<Term, { kind: 'fraction' }>; part: 'num' | 'den' } | null,
+  ): string | null => {
+    for (const t of list) {
+      if (t.id === termId) {
+        const termPlain = formatTermsPlain([t])
+        if (enclosingBracket) {
+          const bf = bracketFactor(enclosingBracket)
+          if (isOneF(bf) && enclosingFrac) {
+            const denPlain = formatTermsPlain(enclosingFrac.fr.den)
+            const where = enclosingFrac.part === 'den' ? 'denominator' : 'numerator'
+            return `Move the ${denPlain} first. ${termPlain} is inside the ${where}.`
+          }
+          const brPlain = formatTermsPlain([enclosingBracket])
+          if (isOneF(bf)) {
+            return `Remove the brackets ${brPlain} first before moving ${termPlain}.`
+          }
+          return `Expand ${brPlain} first before moving ${termPlain}.`
+        }
+        if (enclosingFrac) {
+          const denPlain = formatTermsPlain(enclosingFrac.fr.den)
+          const where = enclosingFrac.part === 'den' ? 'denominator' : 'numerator'
+          return `Move the ${denPlain} first. ${termPlain} is inside the ${where}.`
+        }
+        return null
+      }
+      if (t.kind === 'bracket') {
+        const r = walk(t.inner, t, enclosingFrac)
+        if (r) return r
+      } else if (t.kind === 'fraction') {
+        const rNum = walk(t.num, null, { fr: t, part: 'num' })
+        if (rNum) return rNum
+        const rDen = walk(t.den, null, { fr: t, part: 'den' })
+        if (rDen) return rDen
+      }
+    }
+    return null
+  }
+  return walk(terms, null, null)
+}
+
 /** Move any top-level term (including outside a fraction) across = and flip its sign. */
 export function moveTermAcrossEquals(
   eq: EquationState,
@@ -465,9 +529,12 @@ export function moveTermAcrossEquals(
 
   const idx = src.terms.findIndex((t) => t.id === termId)
   if (idx === -1) {
+    const specific = explainBlockedInnerMove(src.terms, termId)
     return {
       ok: false,
-      reason: 'Expand the bracket or clear the denominator before moving inner terms.',
+      reason:
+        specific ??
+        'Expand the bracket or clear the denominator before moving inner terms.',
     }
   }
 
@@ -737,6 +804,19 @@ export function expandBracket(
   return { ok: true, state: next }
 }
 
+/** Unwraps redundant factor-1 brackets around a whole term list, e.g. [(4x+5)] -> [4x, 5]. */
+function unwrapPlainBracketTerms(terms: Term[]): Term[] {
+  let cur = terms
+  while (
+    cur.length === 1 &&
+    cur[0].kind === 'bracket' &&
+    isOneF(bracketFactor(cur[0]))
+  ) {
+    cur = cur[0].inner
+  }
+  return cur
+}
+
 /** Distribute a fraction's constant denominator across its numerator terms. */
 export function distributeDivisor(
   eq: EquationState,
@@ -759,7 +839,8 @@ export function distributeDivisor(
   if (isZeroF(k)) return { ok: false, reason: 'Cannot divide by zero.' }
 
   const factor = divF(frac(fr.sign ?? 1), k)
-  const distributed = fr.num.map((t) => scaleTerm(t, factor))
+  const numTerms = unwrapPlainBracketTerms(fr.num)
+  const distributed = numTerms.map((t) => scaleTerm(t, factor))
   side.terms.splice(idx, 1, ...distributed)
   side.terms = normalizeTerms(side.terms)
   return { ok: true, state: next }
@@ -777,11 +858,34 @@ export function canSplitFraction(
   )
   if (!fr || fr.kind !== 'fraction') return false
   const denOnly = fr.den.length === 1 ? fr.den[0] : null
+  const numTerms = unwrapPlainBracketTerms(fr.num)
   return (
-    fr.num.length >= 2 &&
+    numTerms.length >= 2 &&
     denOnly !== null &&
     denOnly.kind === 'const' &&
     !isZeroF(denOnly.value)
+  )
+}
+
+/** True when clicking a fraction's constant denominator distributes it into a single bracket, e.g. 2(x-1)/3 -> (2/3)(x-1). */
+export function canDistributeBracketFraction(
+  eq: EquationState,
+  sideName: SideName,
+  fractionId: string,
+): boolean {
+  const side = eq[sideName]
+  const fr = side.terms.find(
+    (t) => t.id === fractionId && t.kind === 'fraction',
+  )
+  if (!fr || fr.kind !== 'fraction') return false
+  const denOnly = fr.den.length === 1 ? fr.den[0] : null
+  const numTerms = unwrapPlainBracketTerms(fr.num)
+  return (
+    denOnly !== null &&
+    denOnly.kind === 'const' &&
+    !isZeroF(denOnly.value) &&
+    numTerms.length === 1 &&
+    numTerms[0].kind === 'bracket'
   )
 }
 
@@ -802,7 +906,8 @@ export function splitFraction(
   if (idx === -1) return { ok: false, reason: 'Fraction not found.' }
   const fr = side.terms[idx]
   if (fr.kind !== 'fraction') return { ok: false, reason: 'Not a fraction.' }
-  if (fr.num.length < 2) {
+  const numTerms = unwrapPlainBracketTerms(fr.num)
+  if (numTerms.length < 2) {
     return { ok: false, reason: 'Only a multi-term numerator can split.' }
   }
   const denOnly = fr.den.length === 1 ? fr.den[0] : null
@@ -815,17 +920,17 @@ export function splitFraction(
   }
 
   const fSign = fr.sign ?? 1
-  const pieces = fr.num.map((nt) => {
+  const pieces = numTerms.map((nt) => {
     // Fold a negative numerator scalar into the piece sign so each split
     // fraction renders canonically (−5/6, not + −5/6).
     let sign: 1 | -1 = fSign
-    let numTerm = nt
-    if (nt.kind === 'const' && nt.value.n < 0) {
+    let numTerm = cloneTerm(nt)
+    if (numTerm.kind === 'const' && numTerm.value.n < 0) {
       sign = (fSign * -1) as 1 | -1
-      numTerm = { ...nt, value: frac(-nt.value.n, nt.value.d) }
-    } else if (nt.kind === 'x' && nt.coeff.n < 0) {
+      numTerm = { ...numTerm, value: frac(-numTerm.value.n, numTerm.value.d) }
+    } else if (numTerm.kind === 'x' && numTerm.coeff.n < 0) {
       sign = (fSign * -1) as 1 | -1
-      numTerm = { ...nt, coeff: frac(-nt.coeff.n, nt.coeff.d) }
+      numTerm = { ...numTerm, coeff: frac(-numTerm.coeff.n, numTerm.coeff.d) }
     }
     return {
       kind: 'fraction' as const,
@@ -839,11 +944,40 @@ export function splitFraction(
         },
       ],
       sign,
+      splitPiece: true as const,
     }
   })
   side.terms.splice(idx, 1, ...pieces)
   side.terms = normalizeTerms(side.terms)
   return { ok: true, state: next, splitIds: pieces.map((p) => p.id) }
+}
+
+/** Collapse already-reduced const/const fractions produced by splitFraction into single const tiles (e.g. +5/6). */
+export function collapseSplitConstFractions(
+  eq: EquationState,
+  sideName: SideName,
+  splitIds?: Set<string>,
+): { state: EquationState; changed: boolean } {
+  let changed = false
+  const next = cloneState(eq)
+  const side = next[sideName]
+  side.terms = side.terms.map((t) => {
+    if (
+      t.kind === 'fraction' &&
+      (splitIds?.has(t.id) || t.splitPiece === true) &&
+      t.num.length === 1 &&
+      t.num[0].kind === 'const' &&
+      t.den.length === 1 &&
+      t.den[0].kind === 'const' &&
+      !isZeroF(t.den[0].value)
+    ) {
+      changed = true
+      const signedNum = mulF(t.num[0].value, frac(t.sign ?? 1))
+      return { kind: 'const', id: uid('c'), value: divF(signedNum, t.den[0].value) }
+    }
+    return t
+  })
+  return { state: next, changed }
 }
 
 /** Tap like terms or common factor on a side to factorise / combine. */
@@ -905,6 +1039,8 @@ export type FusionCandidate =
       /** Set when the pair lives inside a fraction's numerator or denominator. */
       fractionId?: string
       part?: 'num' | 'den'
+      /** Set when the pair lives inside a bracket's inner term list. */
+      bracketId?: string
     }
   | {
       type: 'fraction'
@@ -932,11 +1068,16 @@ export type FusionCandidate =
       fracId: string
     }
 
-/** Every numerator/denominator sum-list inside a side's terms, at any depth. */
-function fractionSumLists(
+/** Every fraction num/den and bracket inner sum-list inside a side, at any depth. */
+function nestedSumLists(
   terms: Term[],
-): { list: Term[]; fractionId: string; part: 'num' | 'den' }[] {
-  const out: { list: Term[]; fractionId: string; part: 'num' | 'den' }[] = []
+): { list: Term[]; fractionId?: string; part?: 'num' | 'den'; bracketId?: string }[] {
+  const out: {
+    list: Term[]
+    fractionId?: string
+    part?: 'num' | 'den'
+    bracketId?: string
+  }[] = []
   const walk = (ts: Term[]) => {
     for (const t of ts) {
       if (t.kind === 'fraction') {
@@ -945,6 +1086,7 @@ function fractionSumLists(
         walk(t.num)
         walk(t.den)
       } else if (t.kind === 'bracket') {
+        out.push({ list: t.inner, bracketId: t.id })
         walk(t.inner)
       }
     }
@@ -1063,9 +1205,9 @@ export function findFusionCandidate(eq: EquationState): FusionCandidate | null {
         secondId: productBracket.factors[1].id,
       }
     }
-    // Like terms inside a fraction's numerator or denominator fuse with the
-    // same rules as top-level terms — never across the fraction bar.
-    for (const { list, fractionId, part } of fractionSumLists(side.terms)) {
+    // Like terms inside brackets and fraction numerators/denominators fuse
+    // with the same rules as top-level terms — never across a boundary.
+    for (const { list, fractionId, part, bracketId } of nestedSumLists(side.terms)) {
       const consts = list.filter((t) => t.kind === 'const')
       if (consts.length >= 2) {
         return {
@@ -1076,6 +1218,7 @@ export function findFusionCandidate(eq: EquationState): FusionCandidate | null {
           secondId: consts[1].id,
           fractionId,
           part,
+          bracketId,
         }
       }
       const xs = list.filter((t) => t.kind === 'x')
@@ -1088,6 +1231,7 @@ export function findFusionCandidate(eq: EquationState): FusionCandidate | null {
           secondId: xs[1].id,
           fractionId,
           part,
+          bracketId,
         }
       }
     }
@@ -1188,10 +1332,18 @@ export function applyFusion(
   if (candidate.type === 'pair') {
     const next = cloneState(eq)
     const side = next[candidate.side]
-    // Pairs inside a fraction fuse within that numerator or denominator only.
+    // Pairs inside a bracket or fraction fuse within that container only.
     let terms: Term[]
     let fraction: Term | null = null
-    if (candidate.fractionId) {
+    let bracket: Term | null = null
+    if (candidate.bracketId) {
+      const br = findTermDeep(side.terms, candidate.bracketId)
+      if (!br || br.kind !== 'bracket') {
+        return { ok: false, reason: 'Bracket not found.' }
+      }
+      bracket = br
+      terms = br.inner
+    } else if (candidate.fractionId) {
       const fr = findTermDeep(side.terms, candidate.fractionId)
       if (!fr || fr.kind !== 'fraction') {
         return { ok: false, reason: 'Fraction not found.' }
@@ -1224,7 +1376,9 @@ export function applyFusion(
     const [lo, hi] = i1 < i2 ? [i1, i2] : [i2, i1]
     terms.splice(hi, 1)
     terms.splice(lo, 1, fused)
-    if (fraction && fraction.kind === 'fraction') {
+    if (bracket && bracket.kind === 'bracket') {
+      bracket.inner = normalizeTerms(bracket.inner)
+    } else if (fraction && fraction.kind === 'fraction') {
       if (candidate.part === 'den') {
         fraction.den = normalizeTerms(fraction.den)
       } else {
@@ -1455,6 +1609,40 @@ export function manualFusionCheck(
           firstId: t1.id,
           secondId: t2.id,
         },
+      }
+    }
+    if (
+      (t1.kind === 'const' && t2.kind === 'x') ||
+      (t1.kind === 'x' && t2.kind === 'const')
+    ) {
+      return { ok: false, reason: 'A number and an x term cannot fuse.' }
+    }
+    return { ok: false, reason: 'Only numbers or x terms can fuse here.' }
+  }
+
+  // Like terms within the same bracket fuse; never across bracket boundaries.
+  if (dragged.role === 'inner' && target.role === 'inner') {
+    if (dragged.bracketId !== target.bracketId) {
+      return { ok: false, reason: 'Those belong to different brackets.' }
+    }
+    const br = findTermDeep(eq[side].terms, dragged.bracketId ?? '')
+    if (!br || br.kind !== 'bracket') {
+      return { ok: false, reason: 'Bracket not found.' }
+    }
+    const t1 = br.inner.find((t) => t.id === dragged.termId)
+    const t2 = br.inner.find((t) => t.id === target.termId)
+    if (!t1 || !t2) return { ok: false, reason: 'Term not found.' }
+    const loc = { type: 'pair' as const, side, bracketId: br.id }
+    if (t1.kind === 'const' && t2.kind === 'const') {
+      return {
+        ok: true,
+        candidate: { ...loc, kind: 'const', firstId: t1.id, secondId: t2.id },
+      }
+    }
+    if (t1.kind === 'x' && t2.kind === 'x') {
+      return {
+        ok: true,
+        candidate: { ...loc, kind: 'x', firstId: t1.id, secondId: t2.id },
       }
     }
     if (

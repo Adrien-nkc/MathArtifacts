@@ -1,3 +1,21 @@
+export function termTileClass(
+  kind: 'const' | 'x',
+  showTileColors: boolean,
+  isFusing: boolean,
+): string {
+  const padding = showTileColors
+    ? 'px-4 py-2.5 sm:px-5 sm:py-3'
+    : 'px-1 py-1 sm:px-1.5 sm:py-1.5'
+  const bg = isFusing
+    ? 'bg-[#7482C4]'
+    : showTileColors
+      ? kind === 'x'
+        ? 'bg-[var(--tile-x)]'
+        : 'bg-[var(--tile-const)]'
+      : 'bg-transparent'
+  return `relative touch-none cursor-grab rounded-2xl text-3xl font-bold text-[#303030] transition-all duration-300 ease-out hover:ring-4 hover:ring-[#303030] active:cursor-grabbing sm:text-5xl ${padding} ${bg}`
+}
+
 export function cloneDragTile(source: HTMLElement): string {
   const clone = source.cloneNode(true) as HTMLElement
   const { display, fontSize, fontWeight, lineHeight } = getComputedStyle(source)

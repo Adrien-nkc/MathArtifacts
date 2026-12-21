@@ -10,9 +10,11 @@ function assertOk(cond: boolean, msg: string) {
 import {
   applyFusion,
   bracketFactor,
+  canDistributeBracketFraction,
   canSplitFraction,
   checkSolvedSide,
   cloneState,
+  collapseSplitConstFractions,
   distributeDivisor,
   eqF,
   expandBracket,
@@ -21,6 +23,7 @@ import {
   guardSolutionPreserved,
   isNegOneF,
   isOneF,
+  isSplitFractionTile,
   locateTerm,
   manualFusionCheck,
   moveDivisorAcrossEquals,
@@ -43,7 +46,7 @@ import {
   statsAfterUndo,
   statsReset,
 } from './gameStats.ts'
-import { cloneDragTile, hideDragSource } from './dragVisuals.ts'
+import { cloneDragTile, hideDragSource, termTileClass } from './dragVisuals.ts'
 
 const TEST_LATEX = '5-\\frac{2(x-3)}{4}=\\frac{x}{3}-(x-1)'
 
@@ -1242,6 +1245,308 @@ runTest('Dragging a group hides its entire subtree and restores its original sty
   } finally {
     globalThis.getComputedStyle = originalGetComputedStyle
   }
+})
+
+// Test 37: bracketed numerator (2x-2+4)/3 = x-2 fuses inside brackets and blocks moving inner terms out
+runTest('37. (2x-2+4)/3 = x-2: fuses inside bracketed numerator and blocks moving inner terms', () => {
+  const parsed = parseLatexEquation('(2x-2+4)/3 = x-2')
+  assertEqual(parsed.ok, true)
+  if (!parsed.ok) return
+  const eq = parsed.state
+  const solBefore = solveLinearEquation(eq)
+  const [fr] = eq.left.terms
+  assertEqual(fr.kind, 'fraction')
+  if (fr.kind !== 'fraction') return
+  const [br] = fr.num
+  assertEqual(br.kind, 'bracket', 'numerator must stay wrapped in brackets on load')
+  if (br.kind !== 'bracket') return
+  assertEqual(br.inner.map(formatTerm).join(' '), '2x - 2 + 4')
+
+  // Auto-fusion candidate must be found inside the bracket
+  const cand = findFusionCandidate(eq)
+  assertOk(cand !== null && cand.type === 'pair', 'expected pair fusion candidate inside bracket')
+  if (!cand || cand.type !== 'pair') return
+  assertEqual(cand.bracketId, br.id)
+  assertEqual(cand.kind, 'const')
+
+  const fused = applyFusion(eq, cand)
+  assertEqual(fused.ok, true)
+  if (!fused.ok) return
+  const [ff] = fused.state.left.terms
+  assertEqual(ff.kind, 'fraction')
+  if (ff.kind !== 'fraction') return
+  const [fb] = ff.num
+  assertEqual(fb.kind, 'bracket', 'bracket must stay around (2x + 2)')
+  if (fb.kind !== 'bracket') return
+  assertEqual(fb.inner.map(formatTerm).join(' '), '2x + 2')
+
+  // Manual fusion dragging -2 onto +4 (and reverse) must fuse identically
+  const neg2 = br.inner.find((t) => t.kind === 'const' && t.value.n === -2)!
+  const plus4 = br.inner.find((t) => t.kind === 'const' && t.value.n === 4)!
+  for (const [dragged, target] of [
+    [neg2, plus4],
+    [plus4, neg2],
+  ] as const) {
+    const check = manualFusionCheck(
+      eq,
+      locateTerm(eq, dragged.id)!,
+      locateTerm(eq, target.id)!,
+    )
+    assertEqual(check.ok, true, 'like terms inside bracket must fuse manually')
+    if (!check.ok) continue
+    const applied = applyFusion(eq, check.candidate)
+    assertEqual(applied.ok, true)
+    if (applied.ok) {
+      const [mf] = applied.state.left.terms
+      if (mf.kind !== 'fraction' || mf.num[0].kind !== 'bracket') {
+        throw new Error('Expected bracketed numerator to remain intact')
+      }
+      assertEqual(mf.num[0].inner.map(formatTerm).join(' '), '2x + 2')
+    }
+  }
+
+  // Moving -2 out of the bracketed numerator across = must stay BLOCKED and name 3
+  const blockedNum = moveTermAcrossEquals(eq, 'left', neg2.id)
+  assertEqual(blockedNum.ok, false)
+  if (!blockedNum.ok) {
+    assertOk(blockedNum.reason.includes('3'), `expected reason to name 3, got: ${blockedNum.reason}`)
+  }
+
+  // Moving -2 out of 5(x - 2) must stay BLOCKED and name 5(x - 2)
+  const brEq = parseLatexEquation('5(x - 2) = 2x + 11')
+  assertEqual(brEq.ok, true)
+  if (brEq.ok && brEq.state.left.terms[0].kind === 'bracket') {
+    const innerNeg2 = brEq.state.left.terms[0].inner.find((t) => t.kind === 'const')!
+    const blockedBr = moveTermAcrossEquals(brEq.state, 'left', innerNeg2.id)
+    assertEqual(blockedBr.ok, false)
+    if (!blockedBr.ok) {
+      assertOk(
+        blockedBr.reason.includes('5(x - 2)'),
+        `expected reason to name 5(x - 2), got: ${blockedBr.reason}`,
+      )
+    }
+  }
+
+  const solAfter = solveLinearEquation(fused.state)
+  assertOk(solBefore !== null && solAfter !== null && eqF(solBefore, solAfter), 'solution must stay equal')
+})
+
+// Test 38: x = (4x+5)/6 (bracketed numerator) splits into 4x/6 + 5/6, fuses to (2/3)x + 5/6 (const tile)
+runTest('38. x = (4x+5)/6: splits bracketed numerator, reduces 4x/6, collapses +5/6 to const tile', () => {
+  const parsed = parseLatexEquation('x = (4x+5)/6')
+  assertEqual(parsed.ok, true)
+  if (!parsed.ok) return
+  const eq = parsed.state
+  const solBefore = solveLinearEquation(eq)
+  const [fr] = eq.right.terms
+  assertEqual(fr.kind, 'fraction')
+  if (fr.kind !== 'fraction') return
+
+  assertEqual(canSplitFraction(eq, 'right', fr.id), true, '(4x+5)/6 must be splittable')
+  const split = splitFraction(eq, 'right', fr.id)
+  assertEqual(split.ok, true)
+  if (!split.ok) return
+  assertEqual(split.state.right.terms.length, 2)
+  assertEqual(formatEq(split.state), 'x = 4x/6 + 5/6')
+
+  const cand = findFusionCandidate(split.state)
+  assertOk(cand !== null && cand.type === 'fraction', '4x/6 must fuse')
+  if (!cand) return
+  const fused = applyFusion(split.state, cand)
+  assertEqual(fused.ok, true)
+  if (!fused.ok) return
+
+  const collapsed = collapseSplitConstFractions(
+    fused.state,
+    'right',
+    new Set(split.splitIds),
+  )
+  assertEqual(collapsed.changed, true, '5/6 from split must collapse into a single const tile')
+  const [r1, r2] = collapsed.state.right.terms
+  assertEqual(r1.kind, 'x')
+  if (r1.kind === 'x') {
+    assertOk(eqF(r1.coeff, frac(2, 3)), `expected 2/3x, got ${r1.coeff.n}/${r1.coeff.d}x`)
+  }
+  assertEqual(r2.kind, 'const', '+5/6 must become one const orange tile')
+  if (r2.kind === 'const') {
+    assertOk(eqF(r2.value, frac(5, 6)), `expected 5/6, got ${r2.value.n}/${r2.value.d}`)
+  }
+  const solAfter = solveLinearEquation(collapsed.state)
+  assertOk(solBefore !== null && solAfter !== null && eqF(solBefore, solAfter), 'solution must stay 5/2')
+})
+
+// Test 39: 2(x-1)/3 and (2(x-1))/3 distribute denominator to (2/3)(x-1)
+runTest('39. 2(x-1)/3 and (2(x-1))/3: distribute 3 gives (2/3)(x-1)', () => {
+  for (const input of ['2(x-1)/3 = 1', '(2(x-1))/3 = 1']) {
+    const parsed = parseLatexEquation(input)
+    assertEqual(parsed.ok, true)
+    if (!parsed.ok) continue
+    const [fr] = parsed.state.left.terms
+    assertEqual(fr.kind, 'fraction')
+    if (fr.kind !== 'fraction') continue
+    assertEqual(canSplitFraction(parsed.state, 'left', fr.id), false)
+    assertEqual(canDistributeBracketFraction(parsed.state, 'left', fr.id), true)
+    const dist = distributeDivisor(parsed.state, 'left', fr.id)
+    assertEqual(dist.ok, true)
+    if (!dist.ok) continue
+    assertEqual(dist.state.left.terms.length, 1)
+    const [br] = dist.state.left.terms
+    assertEqual(br.kind, 'bracket')
+    if (br.kind === 'bracket') {
+      assertOk(eqF(bracketFactor(br), frac(2, 3)), `expected 2/3 factor for ${input}`)
+    }
+    assertEqual(formatEq(dist.state), '2/3(x - 1) = 1')
+  }
+})
+
+// Test 40: Undo snapshot preserves splitIds and fraction fusion targets numId/denId
+runTest('40. x = (4x+5)/6: splitIds match both pieces and fusion targets 4x numId & 6 denId', () => {
+  const parsed = parseLatexEquation('x = (4x+5)/6')
+  assertEqual(parsed.ok, true)
+  if (!parsed.ok) return
+  const fr = parsed.state.right.terms[0]
+  assertEqual(fr.kind, 'fraction')
+  if (fr.kind !== 'fraction') return
+
+  const split = splitFraction(parsed.state, 'right', fr.id)
+  assertEqual(split.ok, true)
+  if (!split.ok) return
+
+  // Both split fraction terms must be represented in splitIds so Undo restores
+  // their single-tile coral/orange style instead of grey fraction blocks.
+  const splitSet = new Set(split.splitIds)
+  assertEqual(split.splitIds.length, 2)
+  assertEqual(split.state.right.terms.length, 2)
+  for (const t of split.state.right.terms) {
+    assertOk(splitSet.has(t.id), `expected splitIds to include ${t.id}`)
+  }
+
+  // The fraction fusion candidate must point to the individual numerator (4x)
+  // and denominator (6) ids so anim-fuse-down / anim-fuse-up slide them together.
+  const [f1, f2] = split.state.right.terms
+  assertOk(f1.kind === 'fraction' && f2.kind === 'fraction', 'expected two split fractions')
+  if (f1.kind !== 'fraction' || f2.kind !== 'fraction') return
+
+  const cand = findFusionCandidate(split.state)
+  assertOk(cand !== null && cand.type === 'fraction', 'expected fraction fusion candidate for 4x/6')
+  if (!cand || cand.type !== 'fraction') return
+  assertEqual(cand.fractionId, f1.id)
+  assertEqual(cand.numId, f1.num[0].id)
+  assertEqual(cand.denId, f1.den[0].id)
+
+  // Moving 4x/6 across = does not mutate the split fraction id, so restoring
+  // splitIds on Undo brings back the exact same coral/orange tile style.
+  const fused = applyFusion(split.state, cand)
+  assertEqual(fused.ok, true)
+  if (!fused.ok) return
+  assertEqual(formatEq(fused.state), 'x = 2/3x + 5/6')
+  // Wait: +5/6 is still in splitIds before collapsing
+  assertOk(splitSet.has(f2.id), 'splitIds must keep +5/6 id for Undo restoration')
+})
+
+// Test 41: splitPiece lives on the AST Term so Undo, Swap, negate, and chained moves share the exact same tile style
+runTest('41. splitPiece persists on Term across clone/Undo, Swap, negate, move, and collapse', () => {
+  // Start with another move before splitting: 2x = (4x+5)/6 + 1 -> move +1 left
+  const parsed = parseLatexEquation('2x = (4x+5)/6 + 1')
+  assertEqual(parsed.ok, true)
+  if (!parsed.ok) return
+  const plus1 = parsed.state.right.terms.find((t) => t.kind === 'const')!
+  const afterMove = moveTermAcrossEquals(parsed.state, 'right', plus1.id)
+  assertEqual(afterMove.ok, true)
+  if (!afterMove.ok) return
+
+  const fr = afterMove.state.right.terms.find((t) => t.kind === 'fraction')!
+  assertEqual(isSplitFractionTile(fr), false, 'unsplit fraction must not use split-tile style')
+
+  const split = splitFraction(afterMove.state, 'right', fr.id)
+  assertEqual(split.ok, true)
+  if (!split.ok) return
+  const [f1, f2] = split.state.right.terms
+  assertEqual(isSplitFractionTile(f1), true, '4x/6 must render as a coral split tile')
+  assertEqual(isSplitFractionTile(f2), true, '+5/6 must render as one orange split tile')
+
+  // Normal unsplit simple fraction like x/3 must stay false
+  const normal = parseLatexEquation('x/3 = 2')
+  assertEqual(normal.ok, true)
+  if (normal.ok) {
+    assertEqual(isSplitFractionTile(normal.state.left.terms[0]), false, 'normal x/3 must not be marked splitPiece')
+  }
+
+  // Preserved across cloneState (Undo snapshot), swapEquationSides, negateEquationSides, and moveTermAcrossEquals
+  const undoSnap = cloneState(split.state)
+  assertOk(
+    undoSnap.right.terms.every((t) => isSplitFractionTile(t)),
+    'Undo snapshot must keep splitPiece on both 4x/6 and +5/6',
+  )
+  const swapped = swapEquationSides(split.state)
+  assertOk(
+    swapped.left.terms.every((t) => isSplitFractionTile(t)),
+    'swapEquationSides must preserve splitPiece',
+  )
+  const negated = negateEquationSides(split.state)
+  assertOk(
+    negated.right.terms.every((t) => isSplitFractionTile(t)),
+    'negateEquationSides must preserve splitPiece',
+  )
+  const movedSplit = moveTermAcrossEquals(split.state, 'right', f2.id)
+  assertEqual(movedSplit.ok, true)
+  if (movedSplit.ok) {
+    const movedPiece = movedSplit.state.left.terms[movedSplit.state.left.terms.length - 1]
+    assertEqual(isSplitFractionTile(movedPiece), true, 'moving a split piece across = must preserve splitPiece')
+  }
+
+  // Collapsing works purely from splitPiece (without needing transient splitIds) after Undo -> re-fuse
+  const cand = findFusionCandidate(undoSnap)
+  assertOk(cand !== null && cand.type === 'fraction', 'expected 4x/6 fusion candidate')
+  if (!cand) return
+  const fused = applyFusion(undoSnap, cand)
+  assertEqual(fused.ok, true)
+  if (!fused.ok) return
+  const collapsed = collapseSplitConstFractions(fused.state, 'right')
+  assertEqual(collapsed.changed, true, 'collapseSplitConstFractions must collapse splitPiece const without splitIds')
+  assertEqual(collapsed.state.right.terms[1].kind, 'const', '+5/6 must collapse into one orange const tile')
+})
+
+// Test 42: split pieces share identical normal tile style rules across split, pause, Undo, Reset, and final
+runTest('42. (3x+5)/2 = x+4: split pieces share normal tile font/size class from frame 1', () => {
+  const constCls = termTileClass('const', true, false)
+  const xCls = termTileClass('x', true, false)
+  assertOk(constCls.includes('text-3xl') && constCls.includes('sm:text-5xl'), 'const tile must use text-3xl sm:text-5xl')
+  assertOk(xCls.includes('text-3xl') && xCls.includes('sm:text-5xl'), 'x tile must use text-3xl sm:text-5xl')
+  assertOk(constCls.includes('px-4 py-2.5 sm:px-5 sm:py-3'), 'const tile must use normal padding')
+  assertOk(xCls.includes('px-4 py-2.5 sm:px-5 sm:py-3'), 'x tile must use normal padding')
+  assertOk(constCls.includes('bg-[var(--tile-const)]'), 'const tile must use orange tile background')
+  assertOk(xCls.includes('bg-[var(--tile-x)]'), 'x tile must use coral tile background')
+  assertEqual(
+    termTileClass('const', false, false),
+    termTileClass('x', false, false),
+    'minimal mode classes must match identically between const and x tiles',
+  )
+  assertOk(termTileClass('const', true, true).includes('bg-[#7482C4]'), 'fusing const tile must turn periwinkle')
+  assertOk(termTileClass('x', true, true).includes('bg-[#7482C4]'), 'fusing x tile must turn periwinkle')
+
+  const parsed = parseLatexEquation('(3x+5)/2 = x+4')
+  assertEqual(parsed.ok, true)
+  if (!parsed.ok) return
+  const fr = parsed.state.left.terms[0]
+  assertEqual(fr.kind, 'fraction')
+  if (fr.kind !== 'fraction') return
+
+  const split = splitFraction(parsed.state, 'left', fr.id)
+  assertEqual(split.ok, true)
+  if (!split.ok) return
+  const [p1, p2] = split.state.left.terms
+  assertEqual(isSplitFractionTile(p1), true, '3x/2 must use shared tile path from frame 1')
+  assertEqual(isSplitFractionTile(p2), true, '+5/2 must use shared tile path from frame 1')
+  assertEqual(findFusionCandidate(split.state), null, '3x/2 and +5/2 are already reduced')
+
+  // Collapsing +5/2 turns it into a normal const tile with the exact same termTileClass
+  const collapsed = collapseSplitConstFractions(split.state, 'left')
+  assertEqual(collapsed.changed, true)
+  assertEqual(collapsed.state.left.terms[1].kind, 'const')
+  const undoSnap = cloneState(split.state)
+  assertOk(undoSnap.left.terms.every((t) => isSplitFractionTile(t)), 'Undo keeps split tile style')
+  assertEqual(isSplitFractionTile(parsed.state.left.terms[0]), false, 'Reset restores original fraction')
 })
 
 console.log(`\nSummary: ${passed} passed, ${failed} failed`)
