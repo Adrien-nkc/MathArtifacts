@@ -15,11 +15,17 @@ import {
 } from "../components/ChatCustomLayout";
 import { PixelCat } from "../components/PixelCat";
 import { createPortal } from "react-dom";
-import { cloneDragTile, hideDragSource, termTileClass } from "./dragVisuals";
+import {
+  cloneDragTile,
+  computeEquationScale,
+  hideDragSource,
+  shouldShowLeadingSign,
+  termTileClass,
+} from "./dragVisuals";
 import {
   applyFusion,
   bracketFactor,
-  canDistributeBracketFraction,
+  canSplitDenominator,
   canSplitFraction,
   checkSolvedSide,
   cloneState,
@@ -172,6 +178,10 @@ function payloadTermRef(
     const loc = locateTerm(eq, payload.termId);
     return loc && loc.fractionId === payload.fractionId ? loc : null;
   }
+  if (payload.kind === "bracket-only" && payload.termId) {
+    const loc = locateTerm(eq, payload.termId);
+    return loc;
+  }
   if (payload.kind === "inner" && payload.termId && payload.bracketId) {
     const loc = locateTerm(eq, payload.termId);
     return loc && loc.role === "inner" && loc.bracketId === payload.bracketId
@@ -220,11 +230,29 @@ function computeFusionHover(
       return null;
     }
   }
-  const target = locateTerm(eq, targetId);
-  if (!target) return null;
+  const targetRaw = locateTerm(eq, targetId);
+  if (!targetRaw) return null;
+  // When dragging a bracket factor onto another bracket factor inside the same
+  // fraction, dropping anywhere on the matching factor's inner terms should
+  // still target that enclosing bracket factor so cancel feels effortless.
+  let resolvedTargetId = targetId;
+  let target = targetRaw;
+  if (
+    payload.kind === "bracket-only" &&
+    dragged.fractionId &&
+    targetRaw.fractionId === dragged.fractionId &&
+    targetRaw.role === "inner" &&
+    targetRaw.bracketId
+  ) {
+    const enclosing = locateTerm(eq, targetRaw.bracketId);
+    if (enclosing) {
+      target = enclosing;
+      resolvedTargetId = enclosing.termId;
+    }
+  }
   const check = manualFusionCheck(eq, dragged, target);
   return {
-    targetId,
+    targetId: resolvedTargetId,
     candidate: check.ok ? check.candidate : null,
     reason: check.ok ? null : check.reason,
   };
@@ -791,7 +819,22 @@ export function EquationGame() {
         drag?.isDragging
       )
         return;
-      const res = splitFraction(equation, side, fractionId);
+      const isMultiSplit = canSplitFraction(equation, side, fractionId);
+      const res = isMultiSplit
+        ? splitFraction(equation, side, fractionId)
+        : (() => {
+            const dist = distributeDivisor(equation, side, fractionId);
+            if (!dist.ok) return dist;
+            const prevIds = new Set(equation[side].terms.map((t) => t.id));
+            const splitIds = dist.state[side].terms
+              .filter((t) => !prevIds.has(t.id))
+              .map((t) => t.id);
+            return {
+              ok: true as const,
+              state: dist.state,
+              splitIds,
+            };
+          })();
       if (!res.ok) {
         showWarning(res.reason);
         return;
@@ -813,8 +856,8 @@ export function EquationGame() {
       setSplitAnim(anim);
       window.setTimeout(() => setSplitAnim({}), 950);
       splitActiveRef.current = true;
-      splitConstIdsRef.current = new Set(res.splitIds);
-      splitSideRef.current = side;
+      splitConstIdsRef.current = isMultiSplit ? new Set(res.splitIds) : null;
+      splitSideRef.current = isMultiSplit ? side : null;
       setSplitting(true);
       // Failsafe: never leave input blocked if the sequence stalls.
       if (splitFailsafeRef.current) {
@@ -1282,7 +1325,7 @@ export function EquationGame() {
       if (!isDragging) {
         if (payload.kind === "divisor" && payload.fractionId) {
           if (
-            canSplitFraction(equation, payload.fromSide, payload.fractionId)
+            canSplitDenominator(equation, payload.fromSide, payload.fractionId)
           ) {
             startSplit(payload.fromSide, payload.fractionId);
           } else {
@@ -1378,6 +1421,8 @@ export function EquationGame() {
 
   const isFusingTile = (id: string) => {
     if (!fusing) return false;
+    if (fusing.type === "cancel")
+      return fusing.numFactorId === id || fusing.denFactorId === id;
     if (fusing.type === "coeffx") return fusing.termId === id;
     if (fusing.type === "xfrac")
       return fusing.xId === id || fusing.fracId === id;
@@ -1387,8 +1432,18 @@ export function EquationGame() {
     return fusing.numId === id || fusing.denId === id;
   };
 
+  const isCancellingTile = (id: string) =>
+    fusing !== null &&
+    fusing.type === "cancel" &&
+    (fusing.numFactorId === id || fusing.denFactorId === id);
+
   const fusingAnimClass = (id: string): string => {
     if (!fusing) return "";
+    if (fusing.type === "cancel") {
+      return fusing.numFactorId === id || fusing.denFactorId === id
+        ? "anim-cancel-factor"
+        : "";
+    }
     if (fusing.type === "coeffx") {
       return fusing.termId === id ? "anim-fuse-left" : "";
     }
@@ -1428,8 +1483,9 @@ export function EquationGame() {
     inFraction = false,
     fusionFracId?: string,
     parentBracketId?: string,
+    inProduct = false,
   ) => {
-    const showSign = idx > 0;
+    const showSign = shouldShowLeadingSign(idx, inProduct);
     if (t.kind === "const" || t.kind === "x") {
       const isX = t.kind === "x";
       const fusingThis = isFusingTile(t.id);
@@ -1492,6 +1548,115 @@ export function EquationGame() {
         <span key={t.id} className={cls}>
           <MathTex tex={tex} />
           {isBurstAnchor(t.id) && <FusionBurst />}
+        </span>
+      );
+    }
+    if (t.kind === "bracket" && t.product) {
+      const bf = bracketFactor(t);
+      const isNegOne = isNegOneF(bf);
+      const isPlainOne = isOneF(bf);
+      const showNumericFactor = !isNegOne && !isPlainOne;
+      const multiplierHoverId = `mult:${t.id}`;
+      const startProductExpansion = (e: React.PointerEvent) =>
+        startPointer(e, {
+          kind: "multiplier",
+          fromSide: sideName,
+          termId: t.id,
+          bracketId: t.id,
+          tex: fracToTex(bf, showSign),
+          tileColor: "#FBB04C",
+        });
+      return (
+        <span
+          key={t.id}
+          className={`inline-flex flex-nowrap items-center transition-all duration-300 ease-out ${
+            showTileColors ? "gap-1.5" : "gap-0.5"
+          } ${extraAnim}`}
+        >
+          {(isNegOne || (isPlainOne && showSign)) && (
+            <span
+              data-ftile={inFraction && isNegOne ? "" : undefined}
+              className={`rounded-lg px-0.5 font-black text-[#303030] ${
+                inFraction && isNegOne
+                  ? `touch-none cursor-grab active:cursor-grabbing ${
+                      hoveredTarget === multiplierHoverId ? "ring-4 ring-[#303030]" : ""
+                    }`
+                  : ""
+              }`}
+              onPointerOver={
+                inFraction && isNegOne
+                  ? (e) => {
+                      if (!isOwnHover(e)) return;
+                      e.stopPropagation();
+                      setHoveredTarget(multiplierHoverId);
+                    }
+                  : undefined
+              }
+              onPointerLeave={
+                inFraction && isNegOne
+                  ? (e) => {
+                      e.stopPropagation();
+                      setHoveredTarget(parentHoverId ?? null);
+                    }
+                  : undefined
+              }
+              onPointerDown={
+                inFraction && isNegOne ? startProductExpansion : undefined
+              }
+            >
+              {isNegOne ? "−" : "+"}
+            </span>
+          )}
+          {showNumericFactor && (
+            <span
+              data-ftile={inFraction ? "" : undefined}
+              onPointerOver={
+                inFraction
+                  ? (e) => {
+                      if (!isOwnHover(e)) return;
+                      e.stopPropagation();
+                      setHoveredTarget(multiplierHoverId);
+                    }
+                  : undefined
+              }
+              onPointerLeave={
+                inFraction
+                  ? (e) => {
+                      e.stopPropagation();
+                      setHoveredTarget(parentHoverId ?? null);
+                    }
+                  : undefined
+              }
+              onPointerDown={inFraction ? startProductExpansion : undefined}
+              className={`rounded-xl text-[#303030] transition-all duration-300 ease-out ${
+                showTileColors
+                  ? "bg-[var(--tile-const)] px-3 py-1.5"
+                  : "bg-transparent px-0.5 py-0.5"
+              } ${
+                inFraction
+                  ? `touch-none cursor-grab active:cursor-grabbing ${
+                      hoveredTarget === multiplierHoverId ? "ring-4 ring-[#303030]" : ""
+                    }`
+                  : ""
+              }`}
+            >
+              <MathTex tex={fracToTex(bf, showSign)} />
+            </span>
+          )}
+          {t.inner.map((factorT, i) =>
+            renderInnerTerm(
+              factorT,
+              i,
+              sideName,
+              fusingAnimClass(factorT.id),
+              parentHoverId,
+              false,
+              inFraction,
+              fusionFracId,
+              undefined,
+              true,
+            ),
+          )}
         </span>
       );
     }
@@ -1565,6 +1730,7 @@ export function EquationGame() {
           )}
           <span
             data-bracket-id={t.id}
+            data-fid={t.id}
             data-ftile=""
             onPointerOver={(e) => {
               if (!isOwnHover(e)) return;
@@ -1583,18 +1749,21 @@ export function EquationGame() {
                 fromSide: sideName,
                 termId: t.id,
                 bracketId: t.id,
+                fractionId: fusionFracId,
+                isGroup: true,
                 tex: "(x)",
                 tileColor: "#7482C4",
               });
             }}
-            className={`touch-none inline-flex cursor-grab items-center rounded-xl border-2 text-[#303030] transition-all duration-300 ease-out active:cursor-grabbing ${
+            className={`relative touch-none inline-flex cursor-grab items-center rounded-xl border-2 text-[#303030] transition-all duration-300 ease-out active:cursor-grabbing ${
               showTileColors
                 ? `gap-1 ${hasBracketAncestor ? "border-[#F9EFE3]" : "border-transparent"} bg-[var(--tile-bracket)] px-2.5 py-1`
                 : "gap-0.5 border-transparent bg-transparent px-0.5 py-0.5"
             } ${
-              hoveredTarget === innerBracketHoverId
+              fuseHoverRing(t.id) ||
+              (hoveredTarget === innerBracketHoverId
                 ? "ring-4 ring-[#303030]"
-                : ""
+                : "")
             }`}
           >
             <MathTex tex="(" />
@@ -1612,6 +1781,9 @@ export function EquationGame() {
               ),
             )}
             <MathTex tex=")" />
+            {isCancellingTile(t.id) && (
+              <span aria-hidden="true" className="anim-cancel-slash pointer-events-none" />
+            )}
           </span>
         </span>
       );
@@ -1714,16 +1886,25 @@ export function EquationGame() {
     );
 
     if (t.kind === "const") {
+      const splitInfo = splitAnim[t.id];
       return renderTermTile({
         id: t.id,
         kind: "const",
         dragTex: fracToTex(t.value, false),
         content: <MathTex tex={fracToTex(t.value, showSign)} />,
         isFusing: fusingThis,
+        extraClass: splitInfo ? "anim-split-piece" : "",
+        style: splitInfo
+          ? ({
+              "--split-x": `${splitInfo.x}px`,
+              "--split-d": `${splitInfo.d}ms`,
+            } as React.CSSProperties)
+          : undefined,
       });
     }
 
     if (t.kind === "x") {
+      const splitInfo = splitAnim[t.id];
       const hasCoeffPill =
         sideTermsCount === 1 && !isOneF(t.coeff) && !isNegOneF(t.coeff);
       const coeffFusing =
@@ -1748,11 +1929,21 @@ export function EquationGame() {
                   tileColor: "#FBB04C",
                 })
               }
+              style={
+                splitInfo
+                  ? ({
+                      "--split-x": "15px",
+                      "--split-d": "0ms",
+                    } as React.CSSProperties)
+                  : undefined
+              }
               className={`relative touch-none cursor-grab rounded-2xl text-3xl font-bold text-[#303030] transition-all duration-300 ease-out hover:ring-4 hover:ring-[#303030] active:cursor-grabbing sm:text-5xl ${
                 showTileColors
                   ? "bg-[var(--tile-const)] px-3.5 py-2.5 sm:px-4 sm:py-3"
                   : "bg-transparent px-0.5 py-1 sm:px-1 sm:py-1.5"
-              } ${coeffFusing ? "anim-fuse-right bg-[#7482C4]" : ""}`}
+              } ${coeffFusing ? "anim-fuse-right bg-[#7482C4]" : ""} ${
+                splitInfo ? "anim-split-piece" : ""
+              }`}
             >
               <MathTex tex={fracToTex(t.coeff, false)} />
               {tutorialTargets.has(`coeff:${t.id}`) && <TutorialCircle />}
@@ -1768,6 +1959,14 @@ export function EquationGame() {
                   tileColor: "#FF8B7B",
                 })
               }
+              style={
+                splitInfo
+                  ? ({
+                      "--split-x": "-15px",
+                      "--split-d": "70ms",
+                    } as React.CSSProperties)
+                  : undefined
+              }
               className={`relative touch-none cursor-grab rounded-2xl text-3xl font-bold text-[#303030] transition-all duration-300 ease-out hover:ring-4 hover:ring-[#303030] active:cursor-grabbing sm:text-5xl ${
                 showTileColors
                   ? "px-4 py-2.5 sm:px-5 sm:py-3"
@@ -1778,7 +1977,9 @@ export function EquationGame() {
                   : showTileColors
                     ? "bg-[var(--tile-x)]"
                     : "bg-transparent"
-              } ${fusingAnimClass(t.id)} ${revealId === t.id ? "anim-fuse-reveal" : ""}`}
+              } ${fusingAnimClass(t.id)} ${revealId === t.id ? "anim-fuse-reveal" : ""} ${
+                splitInfo ? "anim-split-piece" : ""
+              }`}
             >
               <MathTex tex="x" />
               {isBurstAnchor(t.id) && <FusionBurst />}
@@ -1794,6 +1995,13 @@ export function EquationGame() {
         dragTex: xToTex(t.coeff, false),
         content: <MathTex tex={xToTex(t.coeff, showSign)} />,
         isFusing: fusingThis,
+        extraClass: splitInfo ? "anim-split-piece" : "",
+        style: splitInfo
+          ? ({
+              "--split-x": `${splitInfo.x}px`,
+              "--split-d": `${splitInfo.d}ms`,
+            } as React.CSSProperties)
+          : undefined,
       });
     }
 
@@ -1808,9 +2016,7 @@ export function EquationGame() {
       const numDraggable =
         t.num.length === 1 &&
         (t.num[0].kind === "const" || t.num[0].kind === "x");
-      const denCanSplit =
-        canSplitFraction(equation, sideName, t.id) ||
-        canDistributeBracketFraction(equation, sideName, t.id);
+      const denCanSplit = canSplitDenominator(equation, sideName, t.id);
 
       // Single shared render path for pieces created by click-to-split, driven
       // solely by `splitPiece` on the AST Term (so animation, idle, Undo, Reset,
@@ -2048,10 +2254,23 @@ export function EquationGame() {
                           ? "bg-[var(--tile-const)]"
                           : "bg-transparent"
                     } ${fusingAnimClass(denId)}`
-                  : `${showTileColors ? "gap-1.5 bg-[#303030]/10 px-3 py-2" : "gap-0.5 bg-transparent px-1 py-0.5"}`
+                  : t.den.length === 1 &&
+                      t.den[0].kind === "bracket" &&
+                      !t.den[0].product &&
+                      isOneF(bracketFactor(t.den[0]))
+                    ? "gap-0 bg-transparent p-0"
+                    : `${showTileColors ? "gap-1.5 bg-[#303030]/10 px-3 py-2" : "gap-0.5 bg-transparent px-1 py-0.5"}`
               } ${
                 fuseHoverRing(isSimpleDenConst ? t.den[0].id : "") ||
-                (hoveredTarget === divHoverId ? "ring-4 ring-[#303030]" : "")
+                (hoveredTarget === divHoverId &&
+                !(
+                  t.den.length === 1 &&
+                  t.den[0].kind === "bracket" &&
+                  !t.den[0].product &&
+                  isOneF(bracketFactor(t.den[0]))
+                )
+                  ? "ring-4 ring-[#303030]"
+                  : "")
               }`}
             >
               {isSimpleDenConst && t.den[0].kind === "const" ? (
@@ -2066,6 +2285,7 @@ export function EquationGame() {
                     divHoverId,
                     false,
                     true,
+                    t.id,
                   ),
                 )
               )}
@@ -2079,6 +2299,126 @@ export function EquationGame() {
       );
     }
 
+    // Product bracket (e.g. 2(x+1)(x+3) or (x+1)(x+2)): render each factor
+    // as a normal periwinkle bracket with NO wrapper border, wrapper parens, or ×.
+    if (t.product) {
+      const isPlainNegOne =
+        t.factors.length === 1 && isNegOneF(t.factors[0].value);
+      const isPlainOne = t.factors.length === 1 && isOneF(t.factors[0].value);
+      const visibleFactors = !isPlainNegOne && !isPlainOne ? t.factors : [];
+      return (
+        <div
+          key={t.id}
+          data-bracket-id={t.id}
+          className={`flex flex-nowrap items-center text-2xl font-bold transition-all duration-300 ease-out sm:text-4xl ${
+            showTileColors ? "gap-1.5" : "gap-0.5"
+          } ${shakeThis ? "scale-95 opacity-70" : ""}`}
+        >
+          {(isPlainNegOne || (isPlainOne && showSign)) && (
+            <button
+              type="button"
+              data-ftile=""
+              onPointerOver={(e) => {
+                if (!isOwnHover(e)) return;
+                e.stopPropagation();
+                setHoveredTarget(`mult:${t.factors[0].id}`);
+              }}
+              onPointerLeave={(e) => {
+                e.stopPropagation();
+                setHoveredTarget(null);
+              }}
+              onPointerDown={(e) => {
+                e.stopPropagation();
+                setHoveredTarget(`mult:${t.factors[0].id}`);
+                startPointer(e, {
+                  kind: "multiplier",
+                  fromSide: sideName,
+                  termId: t.id,
+                  bracketId: t.id,
+                  tex: isPlainNegOne ? "-" : "+",
+                  tileColor: "#FBB04C",
+                });
+              }}
+              className={`relative touch-none cursor-grab rounded-xl px-2 py-1 text-3xl font-black text-[#303030] transition-all sm:text-5xl ${
+                hoveredTarget === `mult:${t.factors[0].id}`
+                  ? "ring-4 ring-[#303030]"
+                  : ""
+              }`}
+            >
+              {isPlainNegOne ? "−" : "+"}
+            </button>
+          )}
+          {visibleFactors.map((f, fIdx) => {
+            const multHoverId = `mult:${f.id}`;
+            const fFusing = isFusingTile(f.id);
+            return (
+              <button
+                key={f.id}
+                type="button"
+                data-fid={f.id}
+                data-ftile=""
+                onPointerOver={(e) => {
+                  if (!isOwnHover(e)) return;
+                  e.stopPropagation();
+                  setHoveredTarget(multHoverId);
+                }}
+                onPointerLeave={(e) => {
+                  e.stopPropagation();
+                  setHoveredTarget(null);
+                }}
+                onPointerDown={(e) => {
+                  e.stopPropagation();
+                  setHoveredTarget(multHoverId);
+                  startPointer(e, {
+                    kind: "multiplier",
+                    fromSide: sideName,
+                    termId: t.id,
+                    bracketId: t.id,
+                    factorId: f.id,
+                    tex: fracToTex(f.value, fIdx === 0 && showSign),
+                    tileColor: "#FBB04C",
+                  });
+                }}
+                className={`relative touch-none cursor-grab rounded-2xl text-3xl font-bold text-[#303030] transition-all duration-300 ease-out active:cursor-grabbing sm:text-5xl ${
+                  showTileColors
+                    ? "px-3.5 py-2.5 sm:px-4 sm:py-3"
+                    : "px-0.5 py-1 sm:px-1 sm:py-1.5"
+                } ${
+                  fFusing
+                    ? "bg-[#7482C4]"
+                    : showTileColors
+                      ? "bg-[var(--tile-const)]"
+                      : "bg-transparent"
+                } ${fusingAnimClass(f.id)} ${
+                  revealId === f.id ? "anim-fuse-reveal" : ""
+                } ${
+                  fuseHoverRing(f.id) ||
+                  (hoveredTarget === multHoverId ? "ring-4 ring-[#303030]" : "")
+                }`}
+              >
+                <MathTex tex={fracToTex(f.value, fIdx === 0 && showSign)} />
+                {isBurstAnchor(f.id) && <FusionBurst />}
+              </button>
+            );
+          })}
+          {t.inner.map((factorT, i) =>
+            renderInnerTerm(
+              factorT,
+              i,
+              sideName,
+              fusingAnimClass(factorT.id),
+              undefined,
+              false,
+              false,
+              undefined,
+              undefined,
+              true,
+            ),
+          )}
+        </div>
+      );
+    }
+
     // Bracket term: outer touchable outline (whole term), factors (multiplier), blue bracket (bracket-only)
     const isPlainNegOne =
       t.factors.length === 1 && isNegOneF(t.factors[0].value);
@@ -2086,6 +2426,7 @@ export function EquationGame() {
     const visibleFactors = !isPlainNegOne && !isPlainOne ? t.factors : [];
     const wholeHoverId = `whole:${t.id}`;
     const bracketHoverId = `bracket:${t.id}`;
+    const bracketSplitInfo = splitAnim[t.id];
 
     return (
       <div
@@ -2156,7 +2497,20 @@ export function EquationGame() {
           const multHoverId = `mult:${f.id}`;
           const fFusing = isFusingTile(f.id);
           return (
-            <div key={f.id} className="flex items-center gap-1.5">
+            <div
+              key={f.id}
+              style={
+                bracketSplitInfo
+                  ? ({
+                      "--split-x": "15px",
+                      "--split-d": "0ms",
+                    } as React.CSSProperties)
+                  : undefined
+              }
+              className={`flex items-center gap-1.5 ${
+                bracketSplitInfo ? "anim-split-piece" : ""
+              }`}
+            >
               {fIdx > 0 && (
                 <span className="text-2xl font-black text-[#303030] sm:text-3xl">
                   ×
@@ -2216,6 +2570,14 @@ export function EquationGame() {
         <div
           data-bracket-id={t.id}
           data-ftile=""
+          style={
+            bracketSplitInfo
+              ? ({
+                  "--split-x": "-15px",
+                  "--split-d": "70ms",
+                } as React.CSSProperties)
+              : undefined
+          }
           onPointerOver={(e) => {
             if (!isOwnHover(e)) return;
             e.stopPropagation();
@@ -2241,7 +2603,7 @@ export function EquationGame() {
             showTileColors
               ? "gap-1.5 bg-[var(--tile-bracket)] px-3 py-2 sm:px-4 sm:py-2.5"
               : "gap-0.5 bg-transparent px-1 py-0.5 sm:px-1.5 sm:py-1"
-          } ${hoveredTarget === bracketHoverId ? "ring-4 ring-[#303030]" : ""}`}
+          } ${bracketSplitInfo ? "anim-split-piece" : ""} ${hoveredTarget === bracketHoverId ? "ring-4 ring-[#303030]" : ""}`}
         >
           <MathTex tex="(" />
           {t.inner.map((innerT, i) =>
@@ -2460,11 +2822,7 @@ export function EquationGame() {
       if (!container || !row) return;
       const avail = container.clientWidth - 16;
       const natural = row.scrollWidth;
-      if (natural > 0 && avail > 0 && natural > avail) {
-        setEqScale(Math.max(0.32, avail / natural));
-      } else {
-        setEqScale(1);
-      }
+      setEqScale(computeEquationScale(avail, natural));
     };
     recalc();
     window.addEventListener("resize", recalc);
@@ -2647,14 +3005,26 @@ export function EquationGame() {
 
         {!blankMode && (
           <div className="flex min-h-10 flex-wrap items-center justify-center gap-3">
-            {equation.restrictions.map((r) => (
-              <span
-                key={r}
-                className="rounded-xl bg-[#303030] px-3.5 py-2.5 text-xl font-bold text-[#F9EFE3]"
-              >
-                {r}
-              </span>
-            ))}
+            {equation.restrictions.length > 0 && (() => {
+              const xVals = equation.restrictions
+                .filter((r) => r.startsWith("x ≠ "))
+                .map((r) => r.slice(4));
+              const others = equation.restrictions.filter(
+                (r) => !r.startsWith("x ≠ "),
+              );
+              const badges =
+                xVals.length > 0
+                  ? [`x ≠ ${xVals.join(", ")}`, ...others]
+                  : others;
+              return badges.map((r) => (
+                <span
+                  key={r}
+                  className="rounded-xl bg-[#303030] px-3.5 py-2.5 text-xl font-bold text-[#F9EFE3]"
+                >
+                  {r}
+                </span>
+              ));
+            })()}
             {activeWarning && (
               <div className="rounded-xl bg-[#FF8B7B] px-4 py-2 text-sm font-bold text-[#303030]">
                 {activeWarning}

@@ -11,6 +11,7 @@ import {
   applyFusion,
   bracketFactor,
   canDistributeBracketFraction,
+  canSplitDenominator,
   canSplitFraction,
   checkSolvedSide,
   cloneState,
@@ -26,6 +27,7 @@ import {
   isSplitFractionTile,
   locateTerm,
   manualFusionCheck,
+  moveBracketOnlyAcrossEquals,
   moveDivisorAcrossEquals,
   moveMultiplierAcrossEquals,
   moveTermAcrossEquals,
@@ -46,7 +48,13 @@ import {
   statsAfterUndo,
   statsReset,
 } from './gameStats.ts'
-import { cloneDragTile, hideDragSource, termTileClass } from './dragVisuals.ts'
+import {
+  cloneDragTile,
+  computeEquationScale,
+  hideDragSource,
+  shouldShowLeadingSign,
+  termTileClass,
+} from './dragVisuals.ts'
 
 const TEST_LATEX = '5-\\frac{2(x-3)}{4}=\\frac{x}{3}-(x-1)'
 
@@ -69,6 +77,14 @@ function formatTerm(t: Term, idx: number): string {
   }
   if (t.kind === 'bracket') {
     const bf = bracketFactor(t)
+    if (t.product) {
+      const inner = t.inner.map((it) => formatTerm(it, 0)).join('')
+      if (isNegOneF(bf)) return `${idx > 0 ? '- ' : '-'}${inner}`
+      if (isOneF(bf)) return `${plus}${inner}`
+      const s = bf.n < 0 ? (idx > 0 ? '- ' : '-') : plus
+      const abs = bf.d === 1 ? `${Math.abs(bf.n)}` : `${Math.abs(bf.n)}/${bf.d}`
+      return `${s}${abs}${inner}`
+    }
     const inner = t.inner.map((it, i) => formatTerm(it, i)).join(' ')
     if (isNegOneF(bf)) {
       return `${idx > 0 ? '- ' : '-'}(${inner})`
@@ -1547,6 +1563,281 @@ runTest('42. (3x+5)/2 = x+4: split pieces share normal tile font/size class from
   const undoSnap = cloneState(split.state)
   assertOk(undoSnap.left.terms.every((t) => isSplitFractionTile(t)), 'Undo keeps split tile style')
   assertEqual(isSplitFractionTile(parsed.state.left.terms[0]), false, 'Reset restores original fraction')
+})
+
+// Test 43: ((x+1)(x+2))/((x+1)(x+3)) = 2 — cancel first, solve to x = -4
+runTest('43. ((x+1)(x+2))/((x+1)(x+3)) = 2: cancel first, restrictions x ≠ -1, -3, solves to x = -4', () => {
+  const parsed = parseLatexEquation('((x+1)(x+2))/((x+1)(x+3)) = 2')
+  assertEqual(parsed.ok, true, 'should accept cancelling rational equation')
+  if (!parsed.ok) return
+  const eq0 = parsed.state
+  assertEqual(
+    JSON.stringify(eq0.restrictions),
+    JSON.stringify(['x ≠ -1', 'x ≠ -3']),
+    'must carry both x ≠ -1 and x ≠ -3 from load',
+  )
+  // Manual only: never offered by findFusionCandidate
+  assertEqual(findFusionCandidate(eq0), null, 'common factor must NEVER auto-cancel')
+
+  const fr = eq0.left.terms[0]
+  assertEqual(fr.kind, 'fraction')
+  if (fr.kind !== 'fraction') return
+  const numProd = fr.num[0]
+  const denProd = fr.den[0]
+  assertOk(numProd.kind === 'bracket' && numProd.product === true, 'num must be a product bracket')
+  assertOk(denProd.kind === 'bracket' && denProd.product === true, 'den must be a product bracket')
+  if (numProd.kind !== 'bracket' || denProd.kind !== 'bracket') return
+
+  const numX1 = numProd.inner[0]
+  const denX1 = denProd.inner[0]
+  const check = manualFusionCheck(
+    eq0,
+    locateTerm(eq0, numX1.id)!,
+    locateTerm(eq0, denX1.id)!,
+  )
+  assertEqual(check.ok, true, 'dragging (x+1) onto matching (x+1) must be allowed')
+  if (!check.ok || check.candidate.type !== 'cancel') return
+
+  const cancelled = applyFusion(eq0, check.candidate)
+  assertEqual(cancelled.ok, true)
+  if (!cancelled.ok) return
+  assertEqual(
+    JSON.stringify(cancelled.state.restrictions),
+    JSON.stringify(['x ≠ -1', 'x ≠ -3']),
+    'restrictions must remain after cancelling',
+  )
+  // Solve: (x+2)/(x+3) = 2 -> move (x+3) right -> x+2 = 2(x+3) -> expand -> solve x = -4
+  const fr2 = cancelled.state.left.terms[0]
+  const cleared = guardSolutionPreserved(
+    cancelled.state,
+    moveDivisorAcrossEquals(cancelled.state, 'left', fr2.id),
+  )
+  assertEqual(cleared.ok, true)
+  if (!cleared.ok) return
+  assertEqual(formatEq(cleared.state), 'x + 2 = 2(x + 3)', 'no extra brackets after moving denominator')
+  const rhsBr = cleared.state.right.terms[0]
+  const expanded = expandBracket(cleared.state, 'right', rhsBr.id)
+  assertEqual(expanded.ok, true)
+  if (!expanded.ok) return
+  const sol = solveLinearEquation(expanded.state)
+  assertOk(sol !== null && eqF(sol, frac(-4)), `expected x = -4, got ${sol ? `${sol.n}/${sol.d}` : 'null'}`)
+})
+
+// Test 44: move denominator first, block expanding while (x+1) is on both sides, move (x+1) back, cancel -> x = -4
+runTest('44. ((x+1)(x+2))/((x+1)(x+3)) = 2: move denominator, block expand, move (x+1) back, cancel -> x = -4', () => {
+  const parsed = parseLatexEquation('((x+1)(x+2))/((x+1)(x+3)) = 2')
+  assertEqual(parsed.ok, true)
+  if (!parsed.ok) return
+  const eq0 = parsed.state
+  const fr = eq0.left.terms[0]
+  const cleared = guardSolutionPreserved(
+    eq0,
+    moveDivisorAcrossEquals(eq0, 'left', fr.id),
+  )
+  assertEqual(cleared.ok, true)
+  if (!cleared.ok) return
+  assertEqual(formatEq(cleared.state), '(x + 1)(x + 2) = 2(x + 1)(x + 3)')
+
+  // Expanding on either side while (x+1) is on both sides must be blocked
+  const rightProd = cleared.state.right.terms[0]
+  assertOk(rightProd.kind === 'bracket' && rightProd.product === true, 'right side must be a product bracket')
+  if (rightProd.kind !== 'bracket') return
+  const blockedExpand = expandBracket(cleared.state, 'right', rightProd.id)
+  assertEqual(blockedExpand.ok, false, 'expanding must be blocked while (x+1) is on both sides')
+  if (!blockedExpand.ok) {
+    assertEqual(blockedExpand.reason, 'Move (x+1) left and cancel it first.')
+  }
+
+  // Move (x+1) back left
+  const rightX1 = rightProd.inner[0]
+  const movedBack = guardSolutionPreserved(
+    cleared.state,
+    moveBracketOnlyAcrossEquals(cleared.state, 'right', rightX1.id),
+  )
+  assertEqual(movedBack.ok, true)
+  if (!movedBack.ok) return
+  const frBack = movedBack.state.left.terms[0]
+  assertEqual(frBack.kind, 'fraction')
+  if (frBack.kind !== 'fraction') return
+  const numProd = frBack.num[0]
+  assertOk(numProd.kind === 'bracket' && numProd.product === true, 'numerator must be a product bracket')
+  if (numProd.kind !== 'bracket') return
+  const numX1 = numProd.inner[0]
+  const denX1 = frBack.den[0]
+
+  const check = manualFusionCheck(
+    movedBack.state,
+    locateTerm(movedBack.state, numX1.id)!,
+    locateTerm(movedBack.state, denX1.id)!,
+  )
+  assertEqual(check.ok, true, 'expected manual cancel after moving (x+1) back')
+  if (!check.ok || check.candidate.type !== 'cancel') return
+  const cancelled = applyFusion(movedBack.state, check.candidate)
+  assertEqual(cancelled.ok, true)
+  if (!cancelled.ok) return
+  assertEqual(formatEq(cancelled.state), 'x + 2 = 2(x + 3)', 'cancel must unwrap to x + 2 = 2(x + 3)')
+  assertEqual(
+    JSON.stringify(cancelled.state.restrictions),
+    JSON.stringify(['x ≠ -1', 'x ≠ -3']),
+  )
+  const sol = solveLinearEquation(cancelled.state)
+  assertOk(sol !== null && eqF(sol, frac(-4)), `expected x = -4, got ${sol ? `${sol.n}/${sol.d}` : 'null'}`)
+})
+
+// Test 45: (x+1+2)/(x+1) = 2 must NOT cancel, and non-linear equations stay blocked
+runTest('45. (x+1+2)/(x+1) = 2 must NOT cancel; other non-linear equations stay rejected', () => {
+  const parsed = parseLatexEquation('(x+1+2)/(x+1) = 2')
+  assertEqual(parsed.ok, true)
+  if (!parsed.ok) return
+  const fr = parsed.state.left.terms[0]
+  assertEqual(fr.kind, 'fraction')
+  if (fr.kind !== 'fraction') return
+  const check = manualFusionCheck(
+    parsed.state,
+    locateTerm(parsed.state, fr.num[0].id)!,
+    locateTerm(parsed.state, fr.den[0].id)!,
+  )
+  assertEqual(check.ok, false, '(x+1+2)/(x+1) must NOT cancel')
+
+  // Non-cancelling products and quadratics remain blocked
+  for (const bad of [
+    '(x+1)(x+2) = 2',
+    '((x+1)(x+2))/(x+3) = 2',
+    'x^2 = 4',
+  ]) {
+    const res = parseLatexEquation(bad)
+    assertEqual(res.ok, false, `expected "${bad}" to be rejected`)
+  }
+})
+
+// Test 46: product factors never get a leading '+' between them (only sums do)
+runTest('46. product factors omit leading "+" across load, variants, moves, Undo, and Reset', () => {
+  // Rendering rule: sums show '+' for idx > 0; products never show leading '+'
+  assertEqual(shouldShowLeadingSign(0, false), false, 'first term of sum has no leading +')
+  assertEqual(shouldShowLeadingSign(1, false), true, 'later term of sum shows leading +')
+  assertEqual(shouldShowLeadingSign(2, false), true, 'third term of sum shows leading +')
+  assertEqual(shouldShowLeadingSign(0, true), false, 'first factor of product has no leading +')
+  assertEqual(shouldShowLeadingSign(1, true), false, 'second factor of product has no leading +')
+  assertEqual(shouldShowLeadingSign(2, true), false, 'third factor of product has no leading +')
+
+  const variants: Array<[string, string]> = [
+    ['((x+1)(x+2))/((x+1)(x+3))=2', '(x + 1)(x + 2)/(x + 1)(x + 3) = 2'],
+    ['\\frac{(x+1)(x+2)}{(x+1)(x+3)}=2', '(x + 1)(x + 2)/(x + 1)(x + 3) = 2'],
+    ['\\frac{\\left(x+1\\right)\\left(x+2\\right)}{\\left(x+1\\right)\\left(x+3\\right)}=2', '(x + 1)(x + 2)/(x + 1)(x + 3) = 2'],
+    ['((x-1)(x+2))/((x-1)(x-3))=2', '(x - 1)(x + 2)/(x - 1)(x - 3) = 2'],
+    ['((x+1)(x-2))/((x+1)(x+3))=2', '(x + 1)(x - 2)/(x + 1)(x + 3) = 2'],
+  ]
+  for (const [input, expected] of variants) {
+    const res = parseLatexEquation(input)
+    assertEqual(res.ok, true, `expected "${input}" to parse`)
+    if (!res.ok) continue
+    assertEqual(formatEq(res.state), expected, `unexpected format for "${input}"`)
+    const fr = res.state.left.terms[0]
+    assertEqual(fr.kind, 'fraction')
+    if (fr.kind !== 'fraction') continue
+    assertOk(fr.num[0].kind === 'bracket' && fr.num[0].product === true, 'num must stay a product bracket')
+    assertOk(fr.den[0].kind === 'bracket' && fr.den[0].product === true, 'den must stay a product bracket')
+  }
+
+  // Raw $$ delimiters are rejected by parseLatexEquation
+  const withDollars = parseLatexEquation('$$((x+1)(x+2))/((x+1)(x+3))=2$$')
+  assertEqual(withDollars.ok, false, 'raw $$ delimiters are not parsed directly')
+
+  // Moving the whole fraction across '=', moving denominator, Undo, and Reset preserve product structure
+  const parsed = parseLatexEquation('((x+1)(x+2))/((x+1)(x+3))=2')
+  assertEqual(parsed.ok, true)
+  if (!parsed.ok) return
+  const initialSnapshot = cloneState(parsed.state)
+  const fr0 = parsed.state.left.terms[0]
+  assertEqual(fr0.kind, 'fraction')
+  if (fr0.kind !== 'fraction') return
+
+  const movedFrac = moveTermAcrossEquals(parsed.state, 'left', fr0.id)
+  assertEqual(movedFrac.ok, true, 'moving fraction right should succeed')
+  if (movedFrac.ok) {
+    assertEqual(formatEq(movedFrac.state), '0 = 2 - (x + 1)(x + 2)/(x + 1)(x + 3)')
+    const movedFr = movedFrac.state.right.terms[1]
+    assertEqual(movedFr.kind, 'fraction')
+    if (movedFr.kind === 'fraction') {
+      assertOk(movedFr.num[0].kind === 'bracket' && movedFr.num[0].product === true, 'moved num stays product')
+      assertOk(movedFr.den[0].kind === 'bracket' && movedFr.den[0].product === true, 'moved den stays product')
+    }
+  }
+
+  const movedDen = moveDivisorAcrossEquals(parsed.state, 'left', fr0.id)
+  assertEqual(movedDen.ok, true, 'moving denominator right should succeed')
+  if (movedDen.ok) {
+    assertEqual(formatEq(movedDen.state), '(x + 1)(x + 2) = 2(x + 1)(x + 3)')
+    assertOk(movedDen.state.left.terms[0].kind === 'bracket' && movedDen.state.left.terms[0].product === true, 'left side stays product')
+    assertOk(movedDen.state.right.terms[0].kind === 'bracket' && movedDen.state.right.terms[0].product === true, 'right side stays product')
+  }
+
+  // Undo / Reset snapshots preserve product brackets and have no '+' between factors
+  assertEqual(formatEq(initialSnapshot), '(x + 1)(x + 2)/(x + 1)(x + 3) = 2')
+  const resetFr = initialSnapshot.left.terms[0]
+  assertOk(
+    resetFr.kind === 'fraction' &&
+      resetFr.num[0].kind === 'bracket' &&
+      resetFr.num[0].product === true &&
+      resetFr.den[0].kind === 'bracket' &&
+      resetFr.den[0].product === true,
+    'Undo/Reset preserves product brackets',
+  )
+})
+
+// Test 47: whole-equation scale rule (scale 1 when it fits, single uniform factor when overflowing)
+runTest('47. computeEquationScale keeps scale 1 when fitting and scales uniformly on overflow', () => {
+  assertEqual(computeEquationScale(900, 600), 1, 'equation fitting comfortably stays at scale 1')
+  assertEqual(computeEquationScale(600, 600), 1, 'exact fit stays at scale 1')
+  assertEqual(computeEquationScale(0, 600), 1, 'zero available width defaults to scale 1')
+  assertEqual(computeEquationScale(600, 0), 1, 'zero natural width defaults to scale 1')
+  assertEqual(computeEquationScale(500, 1000), 0.5, '2x overflow scales whole equation by 0.5')
+  assertEqual(computeEquationScale(320, 800), 0.4, 'narrow window scales uniformly')
+  assertEqual(computeEquationScale(200, 1000), 0.32, 'extreme overflow clamps at 0.32 minimum')
+})
+
+// Test 48: shared canSplitDenominator matches click behavior for every fraction case
+runTest('48. canSplitDenominator agrees with split/distribute click for -x/3, x/3, (4x+5)/6, 2(x-1)/3, and blocked cases', () => {
+  const splitAllowed: Array<[string, 'left' | 'right', string]> = [
+    ['-\\frac{x}{3} = \\frac{79}{12}', 'left', '-x/3'],
+    ['\\frac{x}{3} = 2', 'left', 'x/3'],
+    ['x = \\frac{4x+5}{6}', 'right', '(4x+5)/6'],
+    ['\\frac{2(x-1)}{3} = 4', 'left', '2(x-1)/3'],
+  ]
+  for (const [latex, side, label] of splitAllowed) {
+    const parsed = parseLatexEquation(latex)
+    assertEqual(parsed.ok, true, `${label} should parse`)
+    if (!parsed.ok) continue
+    const fr = parsed.state[side].terms[0]
+    assertEqual(fr.kind, 'fraction', `${label} should be a fraction`)
+    if (fr.kind !== 'fraction') continue
+    const hint = canSplitDenominator(parsed.state, side, fr.id)
+    const outcome = canSplitFraction(parsed.state, side, fr.id)
+      ? splitFraction(parsed.state, side, fr.id)
+      : distributeDivisor(parsed.state, side, fr.id)
+    assertEqual(hint, true, `bubble should show for ${label}`)
+    assertEqual(outcome.ok, hint, `click result must match hint for ${label}`)
+  }
+
+  // Blocked denominator cases: hint must be false and click must fail
+  const blocked: Array<[string, 'left' | 'right', string]> = [
+    ['\\frac{12}{x-1} = 4', 'left', '12/(x-1)'],
+    ['((x+1)(x+2))/((x+1)(x+3)) = 2', 'left', '((x+1)(x+2))/((x+1)(x+3))'],
+  ]
+  for (const [latex, side, label] of blocked) {
+    const parsed = parseLatexEquation(latex)
+    assertEqual(parsed.ok, true, `${label} should parse`)
+    if (!parsed.ok) continue
+    const fr = parsed.state[side].terms[0]
+    assertEqual(fr.kind, 'fraction', `${label} should be a fraction`)
+    if (fr.kind !== 'fraction') continue
+    const hint = canSplitDenominator(parsed.state, side, fr.id)
+    const outcome = canSplitFraction(parsed.state, side, fr.id)
+      ? splitFraction(parsed.state, side, fr.id)
+      : distributeDivisor(parsed.state, side, fr.id)
+    assertEqual(hint, false, `no bubble should show for ${label}`)
+    assertEqual(outcome.ok, hint, `click result must match hint for ${label}`)
+  }
 })
 
 console.log(`\nSummary: ${passed} passed, ${failed} failed`)

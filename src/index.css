@@ -113,6 +113,32 @@
 .anim-fuse-particle { animation: fuse-particle 1.38s ease-out forwards; }
 .anim-fuse-reveal { animation: fuse-reveal 0.34s cubic-bezier(0.22, 1, 0.36, 1) forwards; }
 
+@keyframes cancel-factor {
+  0% { opacity: 1; transform: scale(1); }
+  55% { opacity: 1; transform: scale(0.96); }
+  100% { opacity: 0.2; transform: scale(0.86); }
+}
+
+@keyframes cancel-slash {
+  0% { transform: translate(-50%, -50%) rotate(-28deg) scaleX(0); opacity: 0; }
+  15% { opacity: 1; }
+  45% { transform: translate(-50%, -50%) rotate(-28deg) scaleX(1); opacity: 1; }
+  100% { transform: translate(-50%, -50%) rotate(-28deg) scaleX(1); opacity: 0.85; }
+}
+
+.anim-cancel-factor { animation: cancel-factor 1.38s ease-out forwards; }
+.anim-cancel-slash {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 118%;
+  height: 5px;
+  border-radius: 9999px;
+  background-color: #ff8b7b;
+  transform-origin: center center;
+  animation: cancel-slash 1.38s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
 @keyframes split-piece {
   0% { transform: translateX(var(--split-x, 0px)) scale(0.85); opacity: 0; }
   55% { opacity: 1; }
@@ -187,7 +213,12 @@
   .anim-fuse-left,
   .anim-fuse-right,
   .anim-fuse-down,
-  .anim-fuse-up {
+  .anim-fuse-up,
+  .anim-cancel-factor {
+    animation: fuse-fade 1.38s linear forwards;
+  }
+  .anim-cancel-slash {
+    transform: translate(-50%, -50%) rotate(-28deg) scaleX(1);
     animation: fuse-fade 1.38s linear forwards;
   }
   .anim-fuse-ring,

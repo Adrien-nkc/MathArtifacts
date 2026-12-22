@@ -16,6 +16,21 @@ export function termTileClass(
   return `relative touch-none cursor-grab rounded-2xl text-3xl font-bold text-[#303030] transition-all duration-300 ease-out hover:ring-4 hover:ring-[#303030] active:cursor-grabbing sm:text-5xl ${padding} ${bg}`
 }
 
+export function shouldShowLeadingSign(idx: number, inProduct = false): boolean {
+  return !inProduct && idx > 0
+}
+
+/** Scales the whole equation only when its natural width overflows available space. */
+export function computeEquationScale(
+  availableWidth: number,
+  naturalWidth: number,
+): number {
+  if (naturalWidth <= 0 || availableWidth <= 0 || naturalWidth <= availableWidth) {
+    return 1
+  }
+  return Math.max(0.32, availableWidth / naturalWidth)
+}
+
 export function cloneDragTile(source: HTMLElement): string {
   const clone = source.cloneNode(true) as HTMLElement
   const { display, fontSize, fontWeight, lineHeight } = getComputedStyle(source)

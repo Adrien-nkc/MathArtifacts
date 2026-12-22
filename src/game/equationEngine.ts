@@ -69,7 +69,14 @@ export interface FactorItem {
 export type Term =
   | { kind: 'const'; id: string; value: Frac }
   | { kind: 'x'; id: string; coeff: Frac }
-  | { kind: 'bracket'; id: string; factors: FactorItem[]; inner: Term[] }
+  | {
+      kind: 'bracket'
+      id: string
+      factors: FactorItem[]
+      inner: Term[]
+      /** True when `inner` holds multiplied factor brackets (e.g. (x+1)(x+2)) rather than summed terms. */
+      product?: true
+    }
   | {
       kind: 'fraction'
       id: string
@@ -79,6 +86,88 @@ export type Term =
       /** True for pieces produced by click-to-split so they always render as single tiles (including after Undo). */
       splitPiece?: true
     }
+
+function isProductBracket(
+  t: Term,
+): t is Extract<Term, { kind: 'bracket' }> & { product: true } {
+  return t.kind === 'bracket' && t.product === true
+}
+
+function isLinearBracket(
+  t: Term,
+): t is Extract<Term, { kind: 'bracket' }> {
+  return t.kind === 'bracket' && !t.product && evalLinear(t.inner) !== null
+}
+
+/** Flattens a term list into `{ factor, factors }` if it represents a scalar times 1+ linear bracket factors. */
+function extractProductFactors(terms: Term[]): {
+  factor: Frac
+  factors: Extract<Term, { kind: 'bracket' }>[]
+} | null {
+  let factor = frac(1)
+  const factors: Extract<Term, { kind: 'bracket' }>[] = []
+  const collect = (list: Term[]): boolean => {
+    if (list.length !== 1) return false
+    const t = list[0]
+    if (t.kind !== 'bracket') return false
+    factor = mulF(factor, bracketFactor(t))
+    if (t.product) {
+      for (const child of t.inner) {
+        if (!collect([child])) return false
+      }
+      return true
+    }
+    if (t.inner.length === 1 && isProductBracket(t.inner[0])) {
+      return collect(t.inner)
+    }
+    if (evalLinear(t.inner) === null) return false
+    factors.push(t)
+    return true
+  }
+  if (!collect(terms) || factors.length === 0) return null
+  return { factor, factors }
+}
+
+/** True when two linear factor brackets represent the same expression (e.g. (x+1) and (1+x)). */
+function areFactorsEquivalent(a: Term, b: Term): boolean {
+  if (!isLinearBracket(a) || !isLinearBracket(b)) return false
+  const la = evalLinear(a.inner)
+  const lb = evalLinear(b.inner)
+  if (!la || !lb) return false
+  return eqF(la.a, lb.a) && eqF(la.b, lb.b)
+}
+
+function buildProductTerm(
+  factor: Frac,
+  factors: Extract<Term, { kind: 'bracket' }>[],
+): Term {
+  if (factors.length === 1) {
+    const only = cloneTerm(factors[0]) as Extract<Term, { kind: 'bracket' }>
+    const combined = mulF(factor, bracketFactor(only))
+    return {
+      kind: 'bracket',
+      id: only.id,
+      factors: [{ id: uid('m'), value: combined }],
+      inner: only.inner,
+    }
+  }
+  return {
+    kind: 'bracket',
+    id: uid('b'),
+    factors: [{ id: uid('m'), value: factor }],
+    inner: factors.map((f) => ({
+      kind: 'bracket',
+      id: f.id,
+      factors: [{ id: uid('m'), value: frac(1) }],
+      inner: f.inner.map(cloneTerm),
+    })),
+    product: true,
+  }
+}
+
+function formatCompactTerms(terms: Term[]): string {
+  return formatTermsPlain(terms).replace(/\s*\+\s*/g, '+').replace(/\s*-\s*/g, '-')
+}
 
 /** True when a fraction term should render as a single coral/orange split tile. */
 export function isSplitFractionTile(t: Term): boolean {
@@ -218,11 +307,28 @@ function evalLinear(terms: Term[]): { a: Frac; b: Frac } | null {
     } else if (t.kind === 'x') {
       a = addF(a, t.coeff)
     } else if (t.kind === 'bracket') {
-      const inner = evalLinear(t.inner)
-      if (!inner) return null
-      const bf = bracketFactor(t)
-      a = addF(a, mulF(bf, inner.a))
-      b = addF(b, mulF(bf, inner.b))
+      if (t.product) {
+        let curA = frac(0)
+        let curB = bracketFactor(t)
+        for (const f of t.inner) {
+          const fl = evalLinear([f])
+          if (!fl) return null
+          const nextA = addF(mulF(curA, fl.b), mulF(curB, fl.a))
+          const nextB = mulF(curB, fl.b)
+          // Quadratic term present
+          if (!isZeroF(mulF(curA, fl.a))) return null
+          curA = nextA
+          curB = nextB
+        }
+        a = addF(a, curA)
+        b = addF(b, curB)
+      } else {
+        const inner = evalLinear(t.inner)
+        if (!inner) return null
+        const bf = bracketFactor(t)
+        a = addF(a, mulF(bf, inner.a))
+        b = addF(b, mulF(bf, inner.b))
+      }
     } else {
       const numLin = evalLinear(t.num)
       const denLin = evalLinear(t.den)
@@ -252,17 +358,94 @@ function countXDenomFractions(terms: Term[]): number {
 }
 
 type SolveValidation =
-  | { ok: true; solution: Frac; restriction: string | null }
+  | { ok: true; solution: Frac; restriction: string | null; restrictions: string[] }
   | { ok: false; reason: string }
 
-function validateEquationSolution(eq: EquationState): SolveValidation {
+/** Cancels matching linear factors one-for-one between two factor lists. */
+function cancelMatchingFactorLists(
+  aList: Extract<Term, { kind: 'bracket' }>[],
+  bList: Extract<Term, { kind: 'bracket' }>[],
+): {
+  remA: Extract<Term, { kind: 'bracket' }>[]
+  remB: Extract<Term, { kind: 'bracket' }>[]
+  cancelledCount: number
+} {
+  const remA = [...aList]
+  const remB = [...bList]
+  let cancelledCount = 0
+  for (let i = remA.length - 1; i >= 0; i -= 1) {
+    const j = remB.findIndex((fb) => areFactorsEquivalent(remA[i], fb))
+    if (j !== -1) {
+      remA.splice(i, 1)
+      remB.splice(j, 1)
+      cancelledCount += 1
+    }
+  }
+  return { remA, remB, cancelledCount }
+}
+
+/** Evaluates a product of linear factors into `{ a, b }` if at most degree 1. */
+function evalProductLinear(
+  factor: Frac,
+  factors: Extract<Term, { kind: 'bracket' }>[],
+): { a: Frac; b: Frac } | null {
+  let a = frac(0)
+  let b = factor
+  for (const f of factors) {
+    const fl = evalLinear(f.inner)
+    if (!fl) return null
+    if (!isZeroF(mulF(a, fl.a))) return null
+    const nextA = addF(mulF(a, fl.b), mulF(b, fl.a))
+    const nextB = mulF(b, fl.b)
+    a = nextA
+    b = nextB
+  }
+  return { a, b }
+}
+
+function collectForbiddenRestrictions(
+  denFactors: Extract<Term, { kind: 'bracket' }>[],
+): { forbidden: Frac[]; restrictions: string[] } {
+  const forbidden: Frac[] = []
+  const restrictions: string[] = []
+  for (const f of denFactors) {
+    const fl = evalLinear(f.inner)
+    if (fl && !isZeroF(fl.a)) {
+      const val = divF(negF(fl.b), fl.a)
+      if (!forbidden.some((existing) => eqF(existing, val))) {
+        forbidden.push(val)
+        restrictions.push(`x ≠ ${formatFrac(val)}`)
+      }
+    }
+  }
+  return { forbidden, restrictions }
+}
+
+function validateEquationSolution(
+  eq: EquationState,
+  allowCrossSideCancel = false,
+): SolveValidation {
   const leftCount = countXDenomFractions(eq.left.terms)
   const rightCount = countXDenomFractions(eq.right.terms)
   const totalXDenoms = leftCount + rightCount
 
   if (totalXDenoms === 0) {
-    const L = evalLinear(eq.left.terms)
-    const R = evalLinear(eq.right.terms)
+    let L = evalLinear(eq.left.terms)
+    let R = evalLinear(eq.right.terms)
+    if ((!L || !R) && allowCrossSideCancel) {
+      const lp = extractProductFactors(eq.left.terms)
+      const rp = extractProductFactors(eq.right.terms)
+      if (lp && rp) {
+        const { remA, remB, cancelledCount } = cancelMatchingFactorLists(
+          lp.factors,
+          rp.factors,
+        )
+        if (cancelledCount > 0) {
+          L = evalProductLinear(lp.factor, remA)
+          R = evalProductLinear(rp.factor, remB)
+        }
+      }
+    }
     if (!L || !R) {
       return { ok: false, reason: 'Only linear equations with x are supported.' }
     }
@@ -277,7 +460,12 @@ function validateEquationSolution(eq: EquationState): SolveValidation {
       }
       return { ok: false, reason: 'This equation has no solution.' }
     }
-    return { ok: true, solution: divF(rhs, coeff), restriction: null }
+    return {
+      ok: true,
+      solution: divF(rhs, coeff),
+      restriction: null,
+      restrictions: [],
+    }
   }
 
   if (totalXDenoms > 1) {
@@ -304,10 +492,76 @@ function validateEquationSolution(eq: EquationState): SolveValidation {
     }
   }
 
-  const N = evalLinear(fracTerm.num)
-  const D = evalLinear(fracTerm.den)
+  let N = evalLinear(fracTerm.num)
+  let D = evalLinear(fracTerm.den)
+  let forbiddenList: Frac[] = []
+  let restrictionsList: string[] = []
+
+  // Allow rational equations whose numerator and denominator are products of
+  // linear factors sharing a common factor that reduces the equation to linear.
+  const numProd = extractProductFactors(fracTerm.num)
+  const denProd = extractProductFactors(fracTerm.den)
+  if (denProd) {
+    const info = collectForbiddenRestrictions(denProd.factors)
+    forbiddenList = info.forbidden
+    restrictionsList = info.restrictions
+  }
+
+  if ((!N || !D) && numProd && denProd) {
+    const { remA, remB, cancelledCount } = cancelMatchingFactorLists(
+      numProd.factors,
+      denProd.factors,
+    )
+    if (cancelledCount > 0) {
+      N = evalProductLinear(numProd.factor, remA)
+      D = evalProductLinear(denProd.factor, remB)
+    }
+  }
+
   if (!N || !D || isZeroF(D.a)) {
-    return { ok: false, reason: 'Denominator with x must be linear.' }
+    if (!N || !D) {
+      return { ok: false, reason: 'Only linear equations with x are supported.' }
+    }
+    // Denominator cancelled down to a nonzero constant — solve directly!
+    if (isZeroF(D.b)) {
+      return { ok: false, reason: 'Cannot divide by zero.' }
+    }
+    const siblings = fracSide.terms.filter((t) => t.id !== fracTerm.id)
+    const R_same = evalLinear(siblings)
+    const L_other = evalLinear(otherSide.terms)
+    if (!R_same || !L_other) {
+      return { ok: false, reason: 'Only linear equations with x are supported.' }
+    }
+    const s = frac(fracTerm.sign ?? 1)
+    const coeff = subF(divF(mulF(s, N.a), D.b), subF(L_other.a, R_same.a))
+    const rhs = subF(subF(L_other.b, R_same.b), divF(mulF(s, N.b), D.b))
+    if (isZeroF(coeff)) {
+      return {
+        ok: false,
+        reason: isZeroF(rhs)
+          ? 'Every x solves this equation. Enter one with a single solution.'
+          : 'This equation has no solution.',
+      }
+    }
+    const sol = divF(rhs, coeff)
+    if (forbiddenList.some((fb) => eqF(sol, fb))) {
+      return {
+        ok: false,
+        reason: 'The solution makes the denominator zero (no solution).',
+      }
+    }
+    return {
+      ok: true,
+      solution: sol,
+      restriction: restrictionsList[0] ?? null,
+      restrictions: restrictionsList,
+    }
+  }
+
+  if (forbiddenList.length === 0) {
+    const fb = divF(negF(D.b), D.a)
+    forbiddenList = [fb]
+    restrictionsList = [`x ≠ ${formatFrac(fb)}`]
   }
 
   const siblings = fracSide.terms.filter((t) => t.id !== fracTerm.id)
@@ -344,8 +598,7 @@ function validateEquationSolution(eq: EquationState): SolveValidation {
   }
 
   const sol = divF(rhs, coeff)
-  const forbidden = divF(negF(D.b), D.a)
-  if (eqF(sol, forbidden)) {
+  if (forbiddenList.some((fb) => eqF(sol, fb))) {
     return {
       ok: false,
       reason: 'The solution makes the denominator zero (no solution).',
@@ -355,13 +608,14 @@ function validateEquationSolution(eq: EquationState): SolveValidation {
   return {
     ok: true,
     solution: sol,
-    restriction: `x ≠ ${formatFrac(forbidden)}`,
+    restriction: restrictionsList[0] ?? null,
+    restrictions: restrictionsList,
   }
 }
 
 /** Solves a linear equation (left = right) for x, returning exact Frac or null if non-linear/degenerate. */
 export function solveLinearEquation(eq: EquationState): Frac | null {
-  const res = validateEquationSolution(eq)
+  const res = validateEquationSolution(eq, true)
   return res.ok ? res.solution : null
 }
 
@@ -443,6 +697,33 @@ function multiplySideByTerms(side: Side, multTerms: Term[]): Side {
     return { terms: [C(0)] }
   }
 
+  const multProd = extractProductFactors(multTerms)
+  if (multProd) {
+    if (side.terms.length === 1 && side.terms[0].kind === 'const') {
+      return { terms: [buildProductTerm(mulF(side.terms[0].value, multProd.factor), multProd.factors)] }
+    }
+    const sideProd = extractProductFactors(side.terms)
+    if (sideProd) {
+      return {
+        terms: [
+          buildProductTerm(
+            mulF(sideProd.factor, multProd.factor),
+            [...sideProd.factors, ...multProd.factors],
+          ),
+        ],
+      }
+    }
+    const sideBracket: Extract<Term, { kind: 'bracket' }> = {
+      kind: 'bracket',
+      id: uid('b'),
+      factors: [{ id: uid('m'), value: frac(1) }],
+      inner: side.terms.map(cloneTerm),
+    }
+    return {
+      terms: [buildProductTerm(multProd.factor, [sideBracket, ...multProd.factors])],
+    }
+  }
+
   if (multTerms.length === 1 && multTerms[0].kind === 'const') {
     const k = multTerms[0].value
     if (side.terms.length === 1) {
@@ -467,7 +748,19 @@ function multiplySideByTerms(side: Side, multTerms: Term[]): Side {
   if (side.terms.length === 1 && side.terms[0].kind === 'const') {
     return { terms: [B(side.terms[0].value, multTerms.map(cloneTerm))] }
   }
-  return { terms: [B(frac(1), side.terms.map(cloneTerm))] }
+  const sideBracket: Extract<Term, { kind: 'bracket' }> = {
+    kind: 'bracket',
+    id: uid('b'),
+    factors: [{ id: uid('m'), value: frac(1) }],
+    inner: side.terms.map(cloneTerm),
+  }
+  const multBracket: Extract<Term, { kind: 'bracket' }> = {
+    kind: 'bracket',
+    id: uid('b'),
+    factors: [{ id: uid('m'), value: frac(1) }],
+    inner: multTerms.map(cloneTerm),
+  }
+  return { terms: [buildProductTerm(frac(1), [sideBracket, multBracket])] }
 }
 
 // --- Moves ---
@@ -649,10 +942,25 @@ export function moveDivisorAcrossEquals(
 
   // Unwrap this fraction into its numerator terms (applying outer sign if negative)
   const fSign = fracTerm.sign ?? 1
-  const unwrapped = fracTerm.num.map((nt) =>
+  const rawNum =
+    fracTerm.num.length === 1 &&
+    fracTerm.num[0].kind === 'bracket' &&
+    !fracTerm.num[0].product &&
+    isOneF(bracketFactor(fracTerm.num[0]))
+      ? fracTerm.num[0].inner
+      : fracTerm.num
+  const unwrapped = rawNum.map((nt) =>
     fSign === -1 ? scaleTerm(nt, frac(-1)) : cloneTerm(nt),
   )
 
+  const divProd = extractProductFactors(divTerms)
+  if (divProd) {
+    for (const r of collectForbiddenRestrictions(divProd.factors).restrictions) {
+      next.restrictions = addRestriction(next.restrictions, r)
+    }
+  } else {
+    next.restrictions = addRestriction(next.restrictions, computeRestriction(divTerms))
+  }
   src.terms = normalizeTerms(unwrapped)
   next[dstName] = multiplySideByTerms(dst, divTerms)
   return { ok: true, state: next }
@@ -708,15 +1016,17 @@ function formatTermsPlain(terms: Term[]): string {
       }
       if (t.kind === 'bracket') {
         const bf = bracketFactor(t)
-        const inner = formatTermsPlain(t.inner)
+        const inner = t.product
+          ? t.inner.map((f) => formatTermsPlain([f])).join('')
+          : `(${formatTermsPlain(t.inner)})`
         if (isNegOneF(bf)) {
-          return `${i > 0 ? '- ' : '-'}(${inner})`
+          return `${i > 0 ? '- ' : '-'}${inner}`
         }
         if (isOneF(bf)) {
-          return `${plus}(${inner})`
+          return `${plus}${inner}`
         }
         const s = bf.n < 0 ? (i > 0 ? '- ' : '-') : plus
-        return `${s}${formatAbsFrac(bf)}(${inner})`
+        return `${s}${formatAbsFrac(bf)}${inner}`
       }
       const numRaw = formatTermsPlain(t.num)
       const denRaw = formatTermsPlain(t.den)
@@ -729,7 +1039,7 @@ function formatTermsPlain(terms: Term[]): string {
     .join(' ')
 }
 
-/** Dragging ONLY the blue bracket (x - 1) across =. */
+/** Dragging a single bracket factor (e.g. (x - 1) or (x + 1)) across =. */
 export function moveBracketOnlyAcrossEquals(
   eq: EquationState,
   fromSide: SideName,
@@ -740,33 +1050,152 @@ export function moveBracketOnlyAcrossEquals(
   const dstName: SideName = fromSide === 'left' ? 'right' : 'left'
   const dst = next[dstName]
 
+  // Case 1: top-level single bracket (e.g. 5(x - 2))
   const idx = src.terms.findIndex((t) => t.id === bracketId && t.kind === 'bracket')
-  if (idx === -1) return { ok: false, reason: 'Bracket not found.' }
-  const br = src.terms[idx]
-  if (br.kind !== 'bracket') return { ok: false, reason: 'Not a bracket.' }
+  if (idx !== -1) {
+    const br = src.terms[idx]
+    if (br.kind !== 'bracket') return { ok: false, reason: 'Not a bracket.' }
+    const bf = bracketFactor(br)
+    if (src.terms.length > 1) {
+      const innerStr = formatTermsPlain(br.inner)
+      const factorStr = formatFrac(bf)
+      return {
+        ok: false,
+        reason: `Move the other terms first. (${innerStr}) only multiplies ${factorStr}.`,
+      }
+    }
+    const lin = evalLinear(br.inner)
+    if (lin && isZeroF(lin.a) && isZeroF(lin.b)) {
+      return { ok: false, reason: 'Cannot divide by zero.' }
+    }
+    const restriction = computeRestriction(br.inner)
+    src.terms = [C(bf.n, bf.d)]
+    dst.terms = isSideZero(dst.terms)
+      ? [C(0)]
+      : [F(dst.terms.map(cloneTerm), br.inner.map(cloneTerm))]
+    next.restrictions = addRestriction(next.restrictions, restriction)
+    return { ok: true, state: next }
+  }
 
-  const bf = bracketFactor(br)
-  if (src.terms.length > 1) {
-    const innerStr = formatTermsPlain(br.inner)
-    const factorStr = formatFrac(bf)
-    return {
-      ok: false,
-      reason: `Move the other terms first. (${innerStr}) only multiplies ${factorStr}.`,
+  // Case 2: factor bracket inside a top-level product (e.g. 2(x+1)(x+3))
+  if (src.terms.length === 1) {
+    const topProd = extractProductFactors(src.terms)
+    const fi = topProd
+      ? topProd.factors.findIndex((f) => f.id === bracketId)
+      : -1
+    if (topProd && fi !== -1) {
+      const picked = topProd.factors[fi]
+      const lin = evalLinear(picked.inner)
+      if (lin && isZeroF(lin.a) && isZeroF(lin.b)) {
+        return { ok: false, reason: 'Cannot divide by zero.' }
+      }
+      const remaining = topProd.factors.filter((_, i) => i !== fi)
+      src.terms =
+        remaining.length > 0
+          ? [buildProductTerm(topProd.factor, remaining)]
+          : [C(topProd.factor.n, topProd.factor.d)]
+      const divisorFactor: Term = {
+        kind: 'bracket',
+        id: uid('b'),
+        factors: [{ id: uid('m'), value: frac(1) }],
+        inner: picked.inner.map(cloneTerm),
+      }
+      dst.terms = isSideZero(dst.terms)
+        ? [C(0)]
+        : [F(dst.terms.map(cloneTerm), [divisorFactor])]
+      next.restrictions = addRestriction(
+        next.restrictions,
+        computeRestriction(picked.inner),
+      )
+      return { ok: true, state: next }
+    }
+
+    // Case 3: factor bracket inside a fraction's numerator or denominator product
+    const fr = src.terms[0]
+    if (fr.kind === 'fraction') {
+      const numProd = extractProductFactors(fr.num)
+      const nfi = numProd
+        ? numProd.factors.findIndex((f) => f.id === bracketId)
+        : -1
+      if (numProd && nfi !== -1) {
+        const picked = numProd.factors[nfi]
+        const lin = evalLinear(picked.inner)
+        if (lin && isZeroF(lin.a) && isZeroF(lin.b)) {
+          return { ok: false, reason: 'Cannot divide by zero.' }
+        }
+        const remaining = numProd.factors.filter((_, i) => i !== nfi)
+        fr.num =
+          remaining.length > 0
+            ? [buildProductTerm(numProd.factor, remaining)]
+            : [C(numProd.factor.n, numProd.factor.d)]
+        const divisorFactor: Term = {
+          kind: 'bracket',
+          id: uid('b'),
+          factors: [{ id: uid('m'), value: frac(1) }],
+          inner: picked.inner.map(cloneTerm),
+        }
+        dst.terms = isSideZero(dst.terms)
+          ? [C(0)]
+          : [F(dst.terms.map(cloneTerm), [divisorFactor])]
+        next.restrictions = addRestriction(
+          next.restrictions,
+          computeRestriction(picked.inner),
+        )
+        return { ok: true, state: next }
+      }
+
+      const denProd = extractProductFactors(fr.den)
+      const dfi = denProd
+        ? denProd.factors.findIndex((f) => f.id === bracketId)
+        : -1
+      if (denProd && dfi !== -1) {
+        const picked = denProd.factors[dfi]
+        const lin = evalLinear(picked.inner)
+        if (lin && isZeroF(lin.a) && isZeroF(lin.b)) {
+          return { ok: false, reason: 'Cannot divide by zero.' }
+        }
+        const remaining = denProd.factors.filter((_, i) => i !== dfi)
+        if (remaining.length === 0 && isOneF(denProd.factor)) {
+          const fSign = fr.sign ?? 1
+          const rawNum =
+            fr.num.length === 1 &&
+            fr.num[0].kind === 'bracket' &&
+            !fr.num[0].product &&
+            isOneF(bracketFactor(fr.num[0]))
+              ? fr.num[0].inner
+              : fr.num
+          src.terms = normalizeTerms(
+            rawNum.map((nt) =>
+              fSign === -1 ? scaleTerm(nt, frac(-1)) : cloneTerm(nt),
+            ),
+          )
+        } else if (remaining.length === 0) {
+          fr.den = [C(denProd.factor.n, denProd.factor.d)]
+        } else {
+          fr.den = [buildProductTerm(denProd.factor, remaining)]
+        }
+        const multFactor: Term = {
+          kind: 'bracket',
+          id: uid('b'),
+          factors: [{ id: uid('m'), value: frac(1) }],
+          inner: picked.inner.map(cloneTerm),
+        }
+        next[dstName] = multiplySideByTerms(dst, [multFactor])
+        next.restrictions = addRestriction(
+          next.restrictions,
+          computeRestriction(picked.inner),
+        )
+        return { ok: true, state: next }
+      }
     }
   }
 
-  const lin = evalLinear(br.inner)
-  if (lin && isZeroF(lin.a) && isZeroF(lin.b)) {
-    return { ok: false, reason: 'Cannot divide by zero.' }
+  // If the factor is inside a fraction/product with sibling terms, give a helpful message.
+  const specific = explainBlockedInnerMove(src.terms, bracketId)
+  return {
+    ok: false,
+    reason: specific ?? 'Move the other terms first before moving this bracket.',
   }
-
-  const restriction = computeRestriction(br.inner)
-  src.terms = [C(bf.n, bf.d)]
-  dst.terms = isSideZero(dst.terms)
-    ? [C(0)]
-    : [F(dst.terms.map(cloneTerm), br.inner.map(cloneTerm))]
-  next.restrictions = addRestriction(next.restrictions, restriction)
-  return { ok: true, state: next }
 }
 
 function findContainingTermList(terms: Term[], id: string): Term[] | null {
@@ -784,18 +1213,75 @@ function findContainingTermList(terms: Term[], id: string): Term[] | null {
   return null
 }
 
+/** Finds a matching linear factor present on both sides of `=` (e.g. (x+1) in (x+1)(x+2) = 2(x+1)(x+3)). */
+function findCommonCrossSideFactor(
+  eq: EquationState,
+  sideName: SideName,
+): Extract<Term, { kind: 'bracket' }> | null {
+  const otherSideName: SideName = sideName === 'left' ? 'right' : 'left'
+  const srcProd = extractProductFactors(eq[sideName].terms)
+  const dstProd = extractProductFactors(eq[otherSideName].terms)
+  if (!srcProd || !dstProd) return null
+  for (const f of srcProd.factors) {
+    if (dstProd.factors.some((df) => areFactorsEquivalent(f, df))) {
+      return f
+    }
+  }
+  return null
+}
+
 /** Expand a bracket by multiplying its factor into every inner term. */
 export function expandBracket(
   eq: EquationState,
   sideName: SideName,
   bracketId: string,
 ): MoveOutcome {
+  const otherSideName: SideName = sideName === 'left' ? 'right' : 'left'
+  const commonFactor = findCommonCrossSideFactor(eq, sideName)
+  if (commonFactor) {
+    return {
+      ok: false,
+      reason: `Move ${formatCompactTerms([commonFactor])} ${otherSideName} and cancel it first.`,
+    }
+  }
+
   const next = cloneState(eq)
   const terms = findContainingTermList(next[sideName].terms, bracketId)
   if (!terms) return { ok: false, reason: 'Bracket not found.' }
   const idx = terms.findIndex((t) => t.id === bracketId)
   const br = terms[idx]
   if (br.kind !== 'bracket') return { ok: false, reason: 'Not a bracket.' }
+
+  // Block expanding a factor that still shares a match in the same fraction's num/den.
+  const onlySide = next[sideName].terms[0]
+  if (next[sideName].terms.length === 1 && onlySide.kind === 'fraction') {
+    const np = extractProductFactors(onlySide.num)
+    const dp = extractProductFactors(onlySide.den)
+    if (np && dp) {
+      const match = np.factors.find((nf) =>
+        dp.factors.some((df) => areFactorsEquivalent(nf, df)),
+      )
+      if (match) {
+        return {
+          ok: false,
+          reason: `Cancel ${formatCompactTerms([match])} first before expanding.`,
+        }
+      }
+    }
+  }
+
+  if (br.product) {
+    const bf = bracketFactor(br)
+    if (isOneF(bf)) {
+      return { ok: false, reason: 'Cannot expand a product of brackets.' }
+    }
+    const [first, ...rest] = br.inner
+    if (!first) return { ok: false, reason: 'Nothing to expand.' }
+    const scaledFirst = scaleTerm(first, bf)
+    br.factors = [{ id: uid('m'), value: frac(1) }]
+    br.inner = [scaledFirst, ...rest]
+    return { ok: true, state: next }
+  }
 
   const bf = bracketFactor(br)
   const expanded = br.inner.map((innerTerm) => scaleTerm(innerTerm, bf))
@@ -846,6 +1332,24 @@ export function distributeDivisor(
   return { ok: true, state: next }
 }
 
+/**
+ * Shared legality check for clicking a fraction's denominator: true exactly
+ * when a tap will split or distribute it via `splitFraction` / `distributeDivisor`.
+ */
+export function canSplitDenominator(
+  eq: EquationState,
+  sideName: SideName,
+  fractionId: string,
+): boolean {
+  const side = eq[sideName]
+  const fr = side.terms.find(
+    (t) => t.id === fractionId && t.kind === 'fraction',
+  )
+  if (!fr || fr.kind !== 'fraction') return false
+  const denOnly = fr.den.length === 1 ? fr.den[0] : null
+  return denOnly !== null && denOnly.kind === 'const' && !isZeroF(denOnly.value)
+}
+
 /** True when a fraction's denominator click can split it into per-term fractions. */
 export function canSplitFraction(
   eq: EquationState,
@@ -859,6 +1363,7 @@ export function canSplitFraction(
   if (!fr || fr.kind !== 'fraction') return false
   const denOnly = fr.den.length === 1 ? fr.den[0] : null
   const numTerms = unwrapPlainBracketTerms(fr.num)
+  if (numTerms.length === 1 && isProductBracket(numTerms[0])) return false
   return (
     numTerms.length >= 2 &&
     denOnly !== null &&
@@ -1067,6 +1572,13 @@ export type FusionCandidate =
       xId: string
       fracId: string
     }
+  | {
+      type: 'cancel'
+      side: SideName
+      fractionId: string
+      numFactorId: string
+      denFactorId: string
+    }
 
 /** Every fraction num/den and bracket inner sum-list inside a side, at any depth. */
 function nestedSumLists(
@@ -1086,7 +1598,9 @@ function nestedSumLists(
         walk(t.num)
         walk(t.den)
       } else if (t.kind === 'bracket') {
-        out.push({ list: t.inner, bracketId: t.id })
+        if (!t.product) {
+          out.push({ list: t.inner, bracketId: t.id })
+        }
         walk(t.inner)
       }
     }
@@ -1243,6 +1757,56 @@ export function applyFusion(
   eq: EquationState,
   candidate: FusionCandidate,
 ): { ok: true; state: EquationState; resultId: string } | MoveError {
+  if (candidate.type === 'cancel') {
+    // Manual only: cancel matching linear factors multiplying the whole numerator
+    // and whole denominator of the same fraction.
+    const next = cloneState(eq)
+    const side = next[candidate.side]
+    const idx = side.terms.findIndex(
+      (t) => t.id === candidate.fractionId && t.kind === 'fraction',
+    )
+    if (idx === -1) return { ok: false, reason: 'Fraction not found.' }
+    const fr = side.terms[idx]
+    if (fr.kind !== 'fraction') return { ok: false, reason: 'Not a fraction.' }
+    const numProd = extractProductFactors(fr.num)
+    const denProd = extractProductFactors(fr.den)
+    if (!numProd || !denProd) {
+      return { ok: false, reason: 'That factor does not multiply the whole fraction.' }
+    }
+    const ni = numProd.factors.findIndex((f) => f.id === candidate.numFactorId)
+    const di = denProd.factors.findIndex((f) => f.id === candidate.denFactorId)
+    if (ni === -1 || di === -1) {
+      return { ok: false, reason: 'Matching factor not found.' }
+    }
+    if (!areFactorsEquivalent(numProd.factors[ni], denProd.factors[di])) {
+      return { ok: false, reason: 'Those factors do not match.' }
+    }
+    const remNum = numProd.factors.filter((_, i) => i !== ni)
+    const remDen = denProd.factors.filter((_, i) => i !== di)
+    const newNum: Term[] =
+      remNum.length > 0
+        ? [buildProductTerm(numProd.factor, remNum)]
+        : [C(numProd.factor.n, numProd.factor.d)]
+    if (remDen.length === 0 && isOneF(denProd.factor)) {
+      const fSign = fr.sign ?? 1
+      const rawNum =
+        remNum.length === 1 && isOneF(numProd.factor)
+          ? remNum[0].inner.map(cloneTerm)
+          : newNum
+      const unwrapped = rawNum.map((nt) =>
+        fSign === -1 ? scaleTerm(nt, frac(-1)) : nt,
+      )
+      side.terms.splice(idx, 1, ...unwrapped)
+      side.terms = normalizeTerms(side.terms)
+      return { ok: true, state: next, resultId: unwrapped[0].id }
+    }
+    fr.num = newNum
+    fr.den =
+      remDen.length > 0
+        ? [buildProductTerm(denProd.factor, remDen)]
+        : [C(denProd.factor.n, denProd.factor.d)]
+    return { ok: true, state: next, resultId: fr.id }
+  }
   if (candidate.type === 'product') {
     const next = cloneState(eq)
     const side = next[candidate.side]
@@ -1500,7 +2064,12 @@ export function locateTerm(eq: EquationState, id: string): TermLocation | null {
               }
             }
           }
-          const inner = search(t.inner, 'inner', fractionId, t.id)
+          const inner = search(
+            t.inner,
+            t.product ? role : 'inner',
+            fractionId,
+            t.id,
+          )
           if (inner) return inner
         }
         if (t.kind === 'fraction') {
@@ -1700,24 +2269,49 @@ export function manualFusionCheck(
   }
 
   const isNumDen =
-    (dragged.role === 'num' && target.role === 'den') ||
-    (dragged.role === 'den' && target.role === 'num')
+    dragged.fractionId !== undefined &&
+    dragged.fractionId === target.fractionId &&
+    ((dragged.role === 'num' && target.role === 'den') ||
+      (dragged.role === 'den' && target.role === 'num'))
   if (isNumDen) {
-    if (dragged.fractionId !== target.fractionId) {
-      return { ok: false, reason: 'Those belong to different fractions.' }
-    }
     const fracTerm = eq[side].terms.find(
       (t) => t.id === dragged.fractionId && t.kind === 'fraction',
     )
+    if (!fracTerm || fracTerm.kind !== 'fraction') {
+      return { ok: false, reason: 'This fraction cannot be simplified.' }
+    }
+    // Check manual factor cancellation first: both numerator and denominator
+    // must be pure products of linear factors so sums like (x+1+2)/(x+1) never cancel.
+    const numId = dragged.role === 'num' ? dragged.termId : target.termId
+    const denId = dragged.role === 'den' ? dragged.termId : target.termId
+    const numProd = extractProductFactors(fracTerm.num)
+    const denProd = extractProductFactors(fracTerm.den)
+    if (numProd && denProd) {
+      const nf = numProd.factors.find((f) => f.id === numId)
+      const df = denProd.factors.find((f) => f.id === denId)
+      if (nf && df && areFactorsEquivalent(nf, df)) {
+        return {
+          ok: true,
+          candidate: {
+            type: 'cancel',
+            side,
+            fractionId: fracTerm.id,
+            numFactorId: nf.id,
+            denFactorId: df.id,
+          },
+        }
+      }
+      if (nf && df) {
+        return { ok: false, reason: 'Only identical factors can cancel.' }
+      }
+    }
     if (
-      !fracTerm ||
-      fracTerm.kind !== 'fraction' ||
       fracTerm.num.length !== 1 ||
       fracTerm.den.length !== 1 ||
       fracTerm.den[0].kind !== 'const' ||
       (fracTerm.num[0].kind !== 'const' && fracTerm.num[0].kind !== 'x')
     ) {
-      return { ok: false, reason: 'This fraction cannot be simplified.' }
+      return { ok: false, reason: 'This factor does not multiply the whole numerator and denominator.' }
     }
     return {
       ok: true,
@@ -2054,8 +2648,18 @@ function parseSideTokens(tokens: Tok[]): { ok: true; terms: Term[] } | MoveError
   }
 
   function multiplyPair(left: Term, right: Term): Term {
-    // Reject x * x or any non-linear product
+    // Allow multiplying linear bracket factors so rational equations like
+    // ((x+1)(x+2))/((x+1)(x+3)) = 2 can parse; validateEquationSolution still
+    // rejects every equation that does not reduce to linear via cancellation.
     if (termsContainX([left]) && termsContainX([right])) {
+      const lp = extractProductFactors([left])
+      const rp = extractProductFactors([right])
+      if (lp && rp) {
+        return buildProductTerm(
+          mulF(lp.factor, rp.factor),
+          [...lp.factors, ...rp.factors],
+        )
+      }
       throw new Error('Only linear equations are supported (no x² or x·x).')
     }
     // Constant * Term
@@ -2069,19 +2673,40 @@ function parseSideTokens(tokens: Tok[]): { ok: true; terms: Term[] } | MoveError
     return left
   }
 
+  function unwrapOuterProduct(terms: Term[]): Term[] {
+    let cur = terms
+    while (
+      cur.length === 1 &&
+      cur[0].kind === 'bracket' &&
+      !cur[0].product &&
+      isOneF(bracketFactor(cur[0])) &&
+      cur[0].inner.length === 1 &&
+      isProductBracket(cur[0].inner[0])
+    ) {
+      cur = cur[0].inner
+    }
+    return cur
+  }
+
   function dividePair(left: Term, right: Term): Term {
+    const numTerms = unwrapOuterProduct([left])
+    const denUnwrapped = unwrapOuterProduct([right])
     const denTerms =
-      right.kind === 'bracket' && isOneF(bracketFactor(right))
-        ? right.inner
-        : [right]
+      denUnwrapped.length === 1 &&
+      denUnwrapped[0].kind === 'bracket' &&
+      !denUnwrapped[0].product &&
+      isOneF(bracketFactor(denUnwrapped[0]))
+        ? denUnwrapped[0].inner
+        : denUnwrapped
     const lin = evalLinear(denTerms)
-    if (!lin) {
+    const denProd = !lin ? extractProductFactors(denTerms) : null
+    if (!lin && !denProd) {
       throw new Error('Unsupported division.')
     }
-    if (isZeroF(lin.a) && isZeroF(lin.b)) {
+    if (lin && isZeroF(lin.a) && isZeroF(lin.b)) {
       throw new Error('Cannot divide by zero.')
     }
-    return F([left], denTerms)
+    return F(numTerms, denTerms)
   }
 
   function parseProduct(): Term {
@@ -2191,13 +2816,14 @@ function parseSideTokens(tokens: Tok[]): { ok: true; terms: Term[] } | MoveError
     }
     if (tok.type === 'frac') {
       consume()
-      const numTerms = parseBracedGroup()
-      const denTerms = parseBracedGroup()
+      const numTerms = unwrapOuterProduct(parseBracedGroup())
+      const denTerms = unwrapOuterProduct(parseBracedGroup())
       const denLin = evalLinear(denTerms)
-      if (!denLin) {
+      const denProd = !denLin ? extractProductFactors(denTerms) : null
+      if (!denLin && !denProd) {
         throw new Error('Unsupported fraction denominator.')
       }
-      if (isZeroF(denLin.a) && isZeroF(denLin.b)) {
+      if (denLin && isZeroF(denLin.a) && isZeroF(denLin.b)) {
         throw new Error('Cannot divide by zero.')
       }
       return F(numTerms, denTerms)
@@ -2265,7 +2891,9 @@ export function parseLatexEquation(latex: string): MoveOutcome {
   if (!check.ok) {
     return { ok: false, reason: check.reason }
   }
-  if (check.restriction) {
+  if (check.restrictions.length > 0) {
+    state.restrictions = [...check.restrictions]
+  } else if (check.restriction) {
     state.restrictions = [check.restriction]
   }
 
