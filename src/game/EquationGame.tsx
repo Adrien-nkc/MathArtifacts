@@ -14,6 +14,7 @@ import {
   type ChatMessageData,
 } from "../components/ChatCustomLayout";
 import { PixelCat } from "../components/PixelCat";
+import { Sandbox } from "../sandbox/Sandbox";
 import { createPortal } from "react-dom";
 import {
   cloneDragTile,
@@ -353,14 +354,14 @@ function playSound(src: string, fallbackSrc?: string, volume = 1) {
   }
 }
 
-function fracToTex(f: Frac, showSign: boolean): string {
+export function fracToTex(f: Frac, showSign: boolean): string {
   const prefix = f.n < 0 ? "-" : showSign ? "+" : "";
   const absN = Math.abs(f.n);
   if (f.d === 1) return `${prefix}${absN}`;
   return `${prefix}\\dfrac{${absN}}{${f.d}}`;
 }
 
-function xToTex(coeff: Frac, showSign: boolean): string {
+export function xToTex(coeff: Frac, showSign: boolean): string {
   const prefix = coeff.n < 0 ? "-" : showSign ? "+" : "";
   if (isOneF(coeff) || isNegOneF(coeff)) {
     return `${prefix}x`;
@@ -372,19 +373,35 @@ interface MathLiveInputProps {
   value: string;
   onChange: (latex: string) => void;
   onSubmit: () => void;
+  compact?: boolean;
+  clearKey?: number;
 }
 
-function MathLiveInput({ value, onChange, onSubmit }: MathLiveInputProps) {
+export function MathLiveInput({
+  value,
+  onChange,
+  onSubmit,
+  compact = false,
+  clearKey,
+}: MathLiveInputProps) {
   const hostRef = useRef<HTMLDivElement | null>(null);
   const mfRef = useRef<MathfieldElement | null>(null);
   const onChangeRef = useRef(onChange);
   const onSubmitRef = useRef(onSubmit);
   const initialValueRef = useRef(value);
+  const compactRef = useRef(compact);
 
   useEffect(() => {
     onChangeRef.current = onChange;
     onSubmitRef.current = onSubmit;
   }, [onChange, onSubmit]);
+
+  useEffect(() => {
+    if (clearKey === undefined) return;
+    if (mfRef.current && mfRef.current.value !== "") {
+      mfRef.current.value = "";
+    }
+  }, [clearKey]);
 
   useEffect(() => {
     const host = hostRef.current;
@@ -398,7 +415,9 @@ function MathLiveInput({ value, onChange, onSubmit }: MathLiveInputProps) {
     mf.style.width = "100%";
     mf.style.backgroundColor = "transparent";
     mf.style.color = "#303030";
-    mf.style.fontSize = "clamp(1.5rem, 4vw, 2.5rem)";
+    mf.style.fontSize = compactRef.current
+      ? "1.25rem"
+      : "clamp(1.5rem, 4vw, 2.5rem)";
     mf.style.fontWeight = "700";
     mf.style.border = "none";
     mf.style.outline = "none";
@@ -426,6 +445,17 @@ function MathLiveInput({ value, onChange, onSubmit }: MathLiveInputProps) {
       host.replaceChildren();
     };
   }, []);
+
+  if (compact) {
+    return (
+      <div
+        onClick={() => mfRef.current?.focus()}
+        className="flex min-h-8 w-full cursor-text items-center bg-transparent"
+      >
+        <div ref={hostRef} className="w-full" />
+      </div>
+    );
+  }
 
   return (
     <div
@@ -3036,7 +3066,9 @@ export function EquationGame() {
 
       {/* Center of attention: chat OR sandbox OR input screen OR live equation */}
       {mode === "sandbox" ? (
-        <main className="relative z-[2] flex min-h-0 w-full max-w-5xl flex-1 flex-col overflow-hidden pt-2" />
+        <main className="relative z-[1] -mx-4 -mb-4 flex min-h-0 w-[calc(100%+2rem)] flex-1 flex-col overflow-hidden pt-2 sm:-mx-8 sm:w-[calc(100%+4rem)]">
+          <Sandbox />
+        </main>
       ) : mode === "chat" ? (
         <main className="relative z-[2] flex min-h-0 w-full max-w-5xl flex-1 flex-col overflow-hidden pt-2">
           <ChatCustomLayout

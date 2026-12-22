@@ -15,6 +15,7 @@ Key files:
 - src/game/EquationGame.tsx: game UI and animations
 - src/game/dragVisuals.ts: drag visuals
 - src/game/equationEngine.test.ts: logic tests
+- src/sandbox/: infinite whiteboard Sandbox tab (canvasMath.ts, sessionState.ts, EquationCard.tsx, SandboxInput.tsx, Sandbox.tsx, sandbox.test.ts)
 - src/components/PixelCat.tsx: Damian, the virtual assistant
 - src/index.css: global styles
 - public/effect.wav, double-effect.wav, swap-effect.wav: sounds

@@ -56,7 +56,7 @@ export interface ChatCustomLayoutProps {
 /* Inline icons                                                        */
 /* ------------------------------------------------------------------ */
 
-function SendIcon() {
+export function ChatSendIcon() {
   return (
     <svg
       width="16"
@@ -72,6 +72,22 @@ function SendIcon() {
       <path d="M12 19V5" />
       <path d="m5 12 7-7 7 7" />
     </svg>
+  );
+}
+
+export function ChatInputShell({
+  children,
+  className = "",
+}: {
+  children: ReactNode;
+  className?: string;
+}) {
+  return (
+    <div
+      className={`flex items-end gap-2 rounded-3xl border-2 border-[#303030]/20 bg-[#F9EFE3] p-2 focus-within:border-[#303030] ${className}`}
+    >
+      {children}
+    </div>
   );
 }
 
@@ -408,7 +424,7 @@ export function ChatCustomLayout({
             </div>
           )}
 
-          <div className="flex items-end gap-2 rounded-3xl border-2 border-[#303030]/20 bg-[#F9EFE3] p-2 focus-within:border-[#303030]">
+          <ChatInputShell>
             <button
               type="button"
               onClick={() => fileInputRef.current?.click()}
@@ -447,9 +463,9 @@ export function ChatCustomLayout({
               className="flex size-10 shrink-0 cursor-pointer items-center justify-center rounded-full bg-[#303030] text-[#F9EFE3] transition-transform duration-150 hover:scale-105 disabled:cursor-not-allowed disabled:opacity-30 disabled:hover:scale-100"
               aria-label="Send message"
             >
-              <SendIcon />
+              <ChatSendIcon />
             </button>
-          </div>
+          </ChatInputShell>
         </div>
       </div>
     </div>
