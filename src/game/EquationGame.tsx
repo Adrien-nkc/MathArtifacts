@@ -14,6 +14,9 @@ import {
   type ChatMessageData,
 } from "../components/ChatCustomLayout";
 import { PixelCat } from "../components/PixelCat";
+import { AchievementToasts } from "../components/AchievementToasts";
+import { AchievementsPanel } from "../components/AchievementsPanel";
+import { LevelSelect } from "../components/LevelSelect";
 import { createPortal } from "react-dom";
 import {
   applyFusion,
@@ -56,6 +59,15 @@ import {
   statsReset,
   type GameStats,
 } from "./gameStats";
+import { useAchievements } from "./useAchievements";
+import {
+  loadLevelProgress,
+  recordLevelClear,
+  saveLevelProgress,
+  type LevelProgress,
+} from "./levelProgress";
+
+type GameMode = "levels" | "custom" | "tutorial" | "chat" | "achievements";
 
 type DragKind = "term" | "multiplier" | "divisor" | "bracket-only" | "numterm";
 
@@ -130,7 +142,12 @@ function payloadTermRef(
       bracketId: payload.bracketId,
     };
   }
-  if (payload.kind === "multiplier" && payload.termId && !payload.factorId && !payload.bracketId) {
+  if (
+    payload.kind === "multiplier" &&
+    payload.termId &&
+    !payload.factorId &&
+    !payload.bracketId
+  ) {
     // Coefficient pill of a lone x term: draggable onto its x to fuse into a fraction.
     return { side: payload.fromSide, role: "coeff", termId: payload.termId };
   }
@@ -504,9 +521,10 @@ function getTutorialStage(eq: EquationState): TutorialStage {
 
 export function EquationGame() {
   const [levelIdx, setLevelIdx] = useState(0);
-  const [mode, setMode] = useState<"levels" | "custom" | "tutorial" | "chat">(
-    "levels",
-  );
+  const [levelPickerOpen, setLevelPickerOpen] = useState(true);
+  const [levelProgress, setLevelProgress] =
+    useState<LevelProgress>(loadLevelProgress);
+  const [mode, setMode] = useState<GameMode>("levels");
   const [chatMessages, setChatMessages] = useState<ChatMessageData[]>([
     {
       id: "preset-welcome",
@@ -551,6 +569,12 @@ export function EquationGame() {
   const [counterClear, setCounterClear] = useState(true);
   const [fusionNonce, setFusionNonce] = useState(0);
   const [fusionPending, setFusionPending] = useState(false);
+  const {
+    record: recordAchievement,
+    unlocked: unlockedAchievements,
+    reset: resetAchievements,
+    toasts: achievementToasts,
+  } = useAchievements();
   const [showTileColors, setShowTileColors] = useState(true);
   const [tutorialFusionIntro, setTutorialFusionIntro] = useState<
     "pending" | "showing" | "dismissed"
@@ -581,18 +605,36 @@ export function EquationGame() {
   const justSwappedRef = useRef(false);
   const statsRef = useRef(stats);
   const mutedRef = useRef(muted);
+  const recordAchievementRef = useRef(recordAchievement);
+  const markLevelCleared = useCallback((levelNumber: number) => {
+    setLevelProgress((prev) => {
+      const next = recordLevelClear(prev, levelNumber, LEVELS.length);
+      saveLevelProgress(next);
+      return next;
+    });
+  }, []);
+  const markLevelClearedRef = useRef(markLevelCleared);
   useEffect(() => {
     statsRef.current = stats;
   }, [stats]);
   useEffect(() => {
     mutedRef.current = muted;
   }, [muted]);
+  useEffect(() => {
+    recordAchievementRef.current = recordAchievement;
+  }, [recordAchievement]);
+  useEffect(() => {
+    markLevelClearedRef.current = markLevelCleared;
+  }, [markLevelCleared]);
 
   const solvedResult = checkSolvedSide(equation);
   const solvedValue = solvedResult?.value ?? null;
   const gameVisible = !(mode === "custom" && customInitial === null);
+  const levelGridOpen = mode === "levels" && levelPickerOpen;
+  const gameUiVisible =
+    mode !== "chat" && mode !== "achievements" && !levelGridOpen;
   const showSolvedBanner =
-    mode !== "chat" &&
+    gameUiVisible &&
     gameVisible &&
     solvedResult !== null &&
     fusing === null &&
@@ -643,6 +685,7 @@ export function EquationGame() {
       setStats((s) => statsAfterMove(s));
       setHasMoved(true);
       setWarning(null);
+      recordAchievementRef.current("move");
       pendingMoveRef.current = true;
     },
     [equation, showWarning, stats],
@@ -656,6 +699,7 @@ export function EquationGame() {
       setStats((s) => statsAfterMove(s));
       setHasMoved(true);
       setWarning(null);
+      recordAchievementRef.current("move");
       pendingMoveRef.current = true;
       setFusionPending(true);
       setFusionNonce((n) => n + 1);
@@ -691,6 +735,8 @@ export function EquationGame() {
       setEquation((prev) => swapEquationSides(prev));
       setHasMoved(true);
       setSwapping(false);
+      recordAchievementRef.current("move");
+      recordAchievementRef.current("swap");
       if (!mutedRef.current) {
         playSound("/swap-effect.wav");
       }
@@ -707,9 +753,12 @@ export function EquationGame() {
     setEquation((prev) => negateEquationSides(prev));
     setHasMoved(true);
     setWarning(null);
+    recordAchievementRef.current("move");
+    recordAchievementRef.current("negate");
   };
 
   const selectLevel = (idx: number) => {
+    setLevelPickerOpen(false);
     if (swapTimerRef.current) window.clearTimeout(swapTimerRef.current);
     setSwapping(false);
     pendingMoveRef.current = false;
@@ -736,6 +785,7 @@ export function EquationGame() {
     setStats(statsAfterUndo(prev.stats));
     setWarning(null);
     setFusing(null);
+    recordAchievementRef.current("undo");
   };
 
   const handleReset = () => {
@@ -771,6 +821,7 @@ export function EquationGame() {
     }
     setCustomError(null);
     setCustomInitial(parsed.state);
+    recordAchievementRef.current("custom");
     setEquation(cloneState(parsed.state));
     setStats(statsReset());
     setComboMult(0);
@@ -781,15 +832,16 @@ export function EquationGame() {
     setTutorialFusionIntro("pending");
   };
 
-  const switchMode = (nextMode: "levels" | "custom" | "tutorial" | "chat") => {
+  const switchMode = (nextMode: GameMode) => {
     if (swapTimerRef.current) window.clearTimeout(swapTimerRef.current);
     setSwapping(false);
     pendingMoveRef.current = false;
     clearPendingFusion();
     setMode(nextMode);
+    setLevelPickerOpen(nextMode === "levels");
     setWarning(null);
     setFusing(null);
-    if (nextMode === "chat") {
+    if (nextMode === "chat" || nextMode === "achievements") {
       return;
     }
     setStats(statsReset());
@@ -918,6 +970,7 @@ export function EquationGame() {
             ]);
             setStats((s) => statsAfterFusion(s));
             setEquation(checked.state);
+            recordAchievementRef.current("fusion", mult);
             setRevealId(res.ok ? res.resultId : null);
             revealTimer = window.setTimeout(() => setRevealId(null), 360);
             if (modeRef.current === "tutorial") {
@@ -939,6 +992,39 @@ export function EquationGame() {
       if (revealTimer) window.clearTimeout(revealTimer);
     };
   }, [equation, drag?.isDragging, hasMoved, fusionNonce]);
+
+  // Achievement: count each transition into a solved state (once per solve).
+  const solvedSeenRef = useRef(false);
+  useEffect(() => {
+    const isSolved = solvedResult !== null && gameUiVisible && gameVisible;
+    if (isSolved && !solvedSeenRef.current) {
+      solvedSeenRef.current = true;
+      recordAchievementRef.current("solve");
+      if (
+        mode === "levels" &&
+        solvedResult.xSide === "left" &&
+        !solvedResult.negativeX
+      ) {
+        recordAchievementRef.current("level", levelIdx + 1);
+        markLevelClearedRef.current(levelIdx + 1);
+      }
+    } else if (!isSolved) {
+      solvedSeenRef.current = false;
+    }
+  }, [solvedResult, gameUiVisible, gameVisible, levelIdx, mode]);
+
+  // Achievement: tutorial completion.
+  const tutorialDoneRef = useRef(false);
+  useEffect(() => {
+    if (mode !== "tutorial") {
+      tutorialDoneRef.current = false;
+      return;
+    }
+    if (tutorialStage?.key === "done" && !tutorialDoneRef.current) {
+      tutorialDoneRef.current = true;
+      recordAchievementRef.current("tutorial");
+    }
+  }, [mode, tutorialStage]);
 
   // Pointer drag & tap lifecycle
   useEffect(() => {
@@ -1055,7 +1141,8 @@ export function EquationGame() {
   const isFusingTile = (id: string) => {
     if (!fusing) return false;
     if (fusing.type === "coeffx") return fusing.termId === id;
-    if (fusing.type === "xfrac") return fusing.xId === id || fusing.fracId === id;
+    if (fusing.type === "xfrac")
+      return fusing.xId === id || fusing.fracId === id;
     if (fusing.type === "pair" || fusing.type === "product") {
       return fusing.firstId === id || fusing.secondId === id;
     }
@@ -1941,9 +2028,21 @@ export function EquationGame() {
             >
               Chat
             </button>
+            <button
+              type="button"
+              disabled={swapping}
+              onClick={() => switchMode("achievements")}
+              className={`cursor-pointer py-1.5 text-sm font-bold text-[#303030] disabled:cursor-not-allowed disabled:opacity-50 ${
+                mode === "achievements"
+                  ? "underline decoration-2 underline-offset-4"
+                  : "opacity-70 hover:opacity-100"
+              }`}
+            >
+              Achievements
+            </button>
           </div>
 
-          {mode !== "chat" && (
+          {gameUiVisible && (
             <div className="flex items-center gap-2">
               <button
                 type="button"
@@ -2004,7 +2103,7 @@ export function EquationGame() {
           )}
         </header>
 
-        {mode !== "chat" && (
+        {gameUiVisible && (
           <div className="flex min-h-10 flex-wrap items-center justify-center gap-3">
             {equation.restrictions.map((r) => (
               <span
@@ -2034,6 +2133,18 @@ export function EquationGame() {
             emptySubtitle="Send a message to test the chat."
           />
         </main>
+      ) : mode === "achievements" ? (
+        <AchievementsPanel
+          unlocked={unlockedAchievements}
+          onReset={resetAchievements}
+        />
+      ) : levelGridOpen ? (
+        <LevelSelect
+          levels={LEVELS}
+          progress={levelProgress}
+          currentIdx={levelIdx}
+          onSelect={selectLevel}
+        />
       ) : mode === "custom" && customInitial === null ? (
         <main className="flex w-full max-w-xl flex-col items-center justify-center gap-5 py-6">
           <div className="text-4xl font-bold text-[#303030]">
@@ -2283,7 +2394,9 @@ export function EquationGame() {
                     <MathTex
                       tex={`${fracToTex(solvedResult.value, false)} = x`}
                     />
-                    <span>. Yet, by an unwritten rule, x likes to go first."</span>
+                    <span>
+                      . Yet, by an unwritten rule, x likes to go first."
+                    </span>
                   </span>
                 </div>
               )}
@@ -2391,30 +2504,23 @@ export function EquationGame() {
         </div>
       )}
 
-      {/* Centered level buttons (hidden in Write your own equation / Chat mode) */}
-      {mode !== "chat" && (
+      {/* Centered level picker button (hidden in Write your own equation / Chat / Achievements / level grid mode) */}
+      {gameUiVisible && (
         <footer className="relative z-[2] flex min-h-9 items-center justify-center">
           {mode === "levels" && (
-            <div className="flex items-center gap-1.5">
-              {LEVELS.map((lvl, idx) => (
-                <button
-                  key={lvl.id}
-                  type="button"
-                  disabled={swapping}
-                  onClick={() => selectLevel(idx)}
-                  className={`h-9 w-9 cursor-pointer rounded-xl text-sm font-extrabold transition disabled:cursor-not-allowed disabled:opacity-40 ${
-                    idx === levelIdx
-                      ? "bg-[#303030] text-[#F9EFE3]"
-                      : "bg-[#FBB04C] text-[#303030] opacity-75 hover:opacity-100"
-                  }`}
-                >
-                  {lvl.id}
-                </button>
-              ))}
-            </div>
+            <button
+              type="button"
+              disabled={swapping}
+              onClick={() => setLevelPickerOpen(true)}
+              className="cursor-pointer rounded-xl border-2 border-[#303030] bg-[#303030] px-5 py-2 text-sm font-extrabold text-[#F9EFE3] transition-transform duration-150 hover:scale-105 disabled:cursor-not-allowed disabled:opacity-40"
+            >
+              Level {level.id} · Browse levels
+            </button>
           )}
         </footer>
       )}
+
+      <AchievementToasts toasts={achievementToasts} muted={muted} />
     </div>
   );
 }
