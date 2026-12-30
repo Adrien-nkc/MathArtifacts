@@ -11,15 +11,25 @@ import {
   panCamera,
   pointDistance,
   pointMidpoint,
+  screenToWorld,
   wheelZoomFactor,
   worldToScreen,
   zoomAtPoint,
   type Camera,
   type Point,
 } from './canvasMath'
+import {
+  applyUndo,
+  duplicateCard,
+  pasteCard,
+  pushUndo,
+  upsertDefinition,
+  type UndoEntry,
+} from './cardOps'
+import { DefinitionsDrawer } from './DefinitionsDrawer'
 import { EquationCard } from './EquationCard'
 import { convertSlashesToFractions } from './formatLatex'
-import { SandboxInput } from './SandboxInput'
+import { SandboxInput, type SandboxInputHandle } from './SandboxInput'
 import {
   getSandboxSession,
   saveSandboxSession,
@@ -31,6 +41,13 @@ import {
   type SnapGuide,
   type SpacingIndicator,
 } from './snapMath'
+import {
+  containsVariable,
+  parseDefinition,
+  substituteOneVariable,
+  substituteVariables,
+  type VarDefinition,
+} from './variables'
 
 type DragState =
   | {
@@ -50,6 +67,10 @@ type DragState =
       width: number
       height: number
       others: CardRect[]
+      /** True once the pointer moves past drag threshold and pointer capture is taken. */
+      hasMoved: boolean
+      /** Definition being dragged (when dragging a `let` card, not duplicating). */
+      draggedDef: VarDefinition | null
     }
 
 function isEditableTarget(target: EventTarget | null): boolean {
@@ -63,13 +84,46 @@ function isEditableTarget(target: EventTarget | null): boolean {
   )
 }
 
+function findDropTargetCardId(
+  worldPt: Point,
+  draggedDef: VarDefinition,
+  others: CardRect[],
+  cards: SandboxCard[],
+): string | null {
+  // Iterate in reverse paint order (topmost card wins)
+  const rectById = new Map<string, CardRect>()
+  for (const r of others) rectById.set(r.id, r)
+
+  for (let i = cards.length - 1; i >= 0; i -= 1) {
+    const c = cards[i]
+    if (c.def) continue
+    const r = rectById.get(c.id)
+    if (!r) continue
+    const inside =
+      worldPt.x >= r.cx - r.width / 2 &&
+      worldPt.x <= r.cx + r.width / 2 &&
+      worldPt.y >= r.cy - r.height / 2 &&
+      worldPt.y <= r.cy + r.height / 2
+    if (!inside) continue
+    if (containsVariable(c.latex, draggedDef)) {
+      return c.id
+    }
+  }
+  return null
+}
+
 export function Sandbox() {
   const initial = getSandboxSession()
   const [cards, setCards] = useState<SandboxCard[]>(() => initial.cards)
   const [camera, setCamera] = useState<Camera>(() => initial.camera)
+  const [definitions, setDefinitions] = useState<VarDefinition[]>(
+    () => initial.definitions,
+  )
   const [selectedCardId, setSelectedCardId] = useState<string | null>(null)
+  const [editingCardId, setEditingCardId] = useState<string | null>(null)
   const [spacePressed, setSpacePressed] = useState(false)
   const [activeCardId, setActiveCardId] = useState<string | null>(null)
+  const [dropTargetId, setDropTargetId] = useState<string | null>(null)
   const [isPanning, setIsPanning] = useState(false)
   const [snapOverlay, setSnapOverlay] = useState<{
     guides: SnapGuide[]
@@ -77,46 +131,124 @@ export function Sandbox() {
   }>({ guides: [], spacings: [] })
 
   const viewportRef = useRef<HTMLDivElement | null>(null)
+  const inputRef = useRef<SandboxInputHandle | null>(null)
   const cameraRef = useRef<Camera>(camera)
   const cardsRef = useRef<SandboxCard[]>(cards)
+  const defsRef = useRef<VarDefinition[]>(definitions)
   const nextIdRef = useRef<number>(initial.nextId)
-  const deletedRef = useRef<SandboxCard[]>(initial.deleted)
+  const undoStackRef = useRef<UndoEntry[]>(initial.undoStack)
+  const clipboardRef = useRef<SandboxCard | null>(initial.clipboard)
+  const pasteCountRef = useRef<number>(0)
   const dragRef = useRef<DragState | null>(null)
+  const dropTargetRef = useRef<string | null>(null)
   const touchPointsRef = useRef<Map<number, Point>>(new Map())
   const pinchRef = useRef<{ dist: number; mid: Point } | null>(null)
+
+  const persistSession = useCallback(
+    (
+      nextCards: SandboxCard[],
+      nextCamera: Camera,
+      nextDefs: VarDefinition[],
+    ) => {
+      saveSandboxSession(
+        nextCards,
+        nextCamera,
+        nextIdRef.current,
+        nextDefs,
+        undoStackRef.current,
+        clipboardRef.current,
+      )
+    },
+    [],
+  )
 
   useEffect(() => {
     cameraRef.current = camera
     cardsRef.current = cards
-    saveSandboxSession(cards, camera, nextIdRef.current, deletedRef.current)
-  }, [cards, camera])
+    defsRef.current = definitions
+    persistSession(cards, camera, definitions)
+  }, [cards, camera, definitions, persistSession])
 
-  // Space-to-pan, Delete/Backspace to remove selected card, Ctrl+Z to restore last deleted card.
-  // Ignored while typing inside MathLive or any editable field.
+  const makeNextId = () => `sb-${nextIdRef.current++}`
+
+  // Keyboard shortcuts (ignored while typing in MathLive or any editable field)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (isEditableTarget(e.target)) return
+      const mod = e.ctrlKey || e.metaKey
+      const key = e.key.toLowerCase()
+
       if (e.code === 'Space' && !e.repeat) {
         e.preventDefault()
         setSpacePressed(true)
         return
       }
+
       if ((e.key === 'Delete' || e.key === 'Backspace') && selectedCardId) {
         e.preventDefault()
         const target = cardsRef.current.find((c) => c.id === selectedCardId)
         if (!target) return
-        deletedRef.current = [...deletedRef.current, target]
+        undoStackRef.current = pushUndo(undoStackRef.current, {
+          kind: 'delete',
+          card: target,
+        })
         setCards((prev) => prev.filter((c) => c.id !== selectedCardId))
         setSelectedCardId(null)
         return
       }
-      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === 'z') {
-        const last = deletedRef.current[deletedRef.current.length - 1]
-        if (!last) return
+
+      if (mod && !e.shiftKey && key === 'z') {
+        const res = applyUndo(cardsRef.current, undoStackRef.current)
+        if (!res.changed) return
         e.preventDefault()
-        deletedRef.current = deletedRef.current.slice(0, -1)
-        setCards((prev) => [...prev, last])
-        setSelectedCardId(last.id)
+        undoStackRef.current = res.stack
+        setCards(res.cards)
+        setSelectedCardId(res.selectId)
+        persistSession(res.cards, cameraRef.current, defsRef.current)
+        return
+      }
+
+      if (mod && !e.shiftKey && key === 'd') {
+        if (!selectedCardId) return
+        const target = cardsRef.current.find((c) => c.id === selectedCardId)
+        if (!target) return
+        e.preventDefault()
+        const copy = duplicateCard(target, makeNextId())
+        undoStackRef.current = pushUndo(undoStackRef.current, {
+          kind: 'duplicate',
+          cardId: copy.id,
+        })
+        setCards((prev) => [...prev, copy])
+        setSelectedCardId(copy.id)
+        return
+      }
+
+      if (mod && !e.shiftKey && key === 'c') {
+        if (!selectedCardId) return
+        const target = cardsRef.current.find((c) => c.id === selectedCardId)
+        if (!target) return
+        e.preventDefault()
+        clipboardRef.current = {
+          ...target,
+          def: target.def ? { ...target.def } : undefined,
+        }
+        pasteCountRef.current = 0
+        persistSession(cardsRef.current, cameraRef.current, defsRef.current)
+        return
+      }
+
+      if (mod && !e.shiftKey && key === 'v') {
+        const clip = clipboardRef.current
+        if (!clip) return
+        e.preventDefault()
+        pasteCountRef.current += 1
+        const pasted = pasteCard(clip, makeNextId(), pasteCountRef.current)
+        undoStackRef.current = pushUndo(undoStackRef.current, {
+          kind: 'duplicate',
+          cardId: pasted.id,
+        })
+        setCards((prev) => [...prev, pasted])
+        setSelectedCardId(pasted.id)
       }
     }
     const onKeyUp = (e: KeyboardEvent) => {
@@ -132,7 +264,7 @@ export function Sandbox() {
       window.removeEventListener('keyup', onKeyUp)
       window.removeEventListener('blur', onBlur)
     }
-  }, [selectedCardId])
+  }, [selectedCardId, persistSession])
 
   // Wheel pan & Ctrl/Meta+wheel zoom around cursor (non-passive so browser zoom stays blocked)
   useEffect(() => {
@@ -181,6 +313,8 @@ export function Sandbox() {
         dragRef.current = null
         setActiveCardId(null)
         setIsPanning(false)
+        setDropTargetId(null)
+        dropTargetRef.current = null
         el.setPointerCapture(e.pointerId)
         return
       }
@@ -188,6 +322,7 @@ export function Sandbox() {
 
     if (e.button === 0 || e.button === 1) {
       setSelectedCardId(null)
+      setEditingCardId(null)
       el.setPointerCapture(e.pointerId)
       startPan(e.pointerId, e.clientX, e.clientY)
     }
@@ -207,7 +342,10 @@ export function Sandbox() {
       if (isEditableTarget(document.activeElement)) {
         ;(document.activeElement as HTMLElement).blur()
       }
-      viewportRef.current?.setPointerCapture(e.pointerId)
+      // Do NOT capture the pointer on viewportRef yet — capturing on pointerdown
+      // redirects click/dblclick to the viewport so the card's onDoubleClick never fires.
+      // Capture happens in pointermove once the user actually drags.
+
       const viewport = viewportRef.current
       const sizeMap = new Map<string, { width: number; height: number }>()
       if (viewport) {
@@ -224,8 +362,32 @@ export function Sandbox() {
           })
       }
       const grabbedSize = sizeMap.get(card.id) ?? { width: 0, height: 0 }
+
+      // Alt at drag start duplicates the card (Figma style) and drags the copy.
+      const isAltDuplicate = e.altKey
+      let activeCard = card
+      if (isAltDuplicate) {
+        const copy = duplicateCard(card, makeNextId(), { x: 0, y: 0 })
+        undoStackRef.current = pushUndo(undoStackRef.current, {
+          kind: 'duplicate',
+          cardId: copy.id,
+        })
+        activeCard = copy
+        setCards((prev) => [...prev, copy])
+      } else {
+        // Bring grabbed card to front without changing its world position.
+        setCards((prev) => {
+          const idx = prev.findIndex((c) => c.id === card.id)
+          if (idx === -1 || idx === prev.length - 1) return prev
+          const next = [...prev]
+          const [moved] = next.splice(idx, 1)
+          next.push(moved)
+          return next
+        })
+      }
+
       const others: CardRect[] = cardsRef.current
-        .filter((c) => c.id !== card.id)
+        .filter((c) => c.id !== activeCard.id)
         .map((c) => {
           const s = sizeMap.get(c.id) ?? { width: 0, height: 0 }
           return {
@@ -236,30 +398,26 @@ export function Sandbox() {
             height: s.height,
           }
         })
+
       dragRef.current = {
         kind: 'card',
         pointerId: e.pointerId,
-        cardId: card.id,
+        cardId: activeCard.id,
         startPointerX: e.clientX,
         startPointerY: e.clientY,
-        startCardX: card.x,
-        startCardY: card.y,
+        startCardX: activeCard.x,
+        startCardY: activeCard.y,
         width: grabbedSize.width,
         height: grabbedSize.height,
         others,
+        hasMoved: false,
+        draggedDef: !isAltDuplicate && activeCard.def ? activeCard.def : null,
       }
-      setSelectedCardId(card.id)
-      setActiveCardId(card.id)
+      setSelectedCardId(activeCard.id)
+      setActiveCardId(activeCard.id)
       setSnapOverlay({ guides: [], spacings: [] })
-      // Bring grabbed card to front without changing its world position.
-      setCards((prev) => {
-        const idx = prev.findIndex((c) => c.id === card.id)
-        if (idx === -1 || idx === prev.length - 1) return prev
-        const next = [...prev]
-        const [moved] = next.splice(idx, 1)
-        next.push(moved)
-        return next
-      })
+      setDropTargetId(null)
+      dropTargetRef.current = null
     },
     [spacePressed],
   )
@@ -298,36 +456,68 @@ export function Sandbox() {
       drag.lastX = e.clientX
       drag.lastY = e.clientY
       setCamera((prev) => panCamera(prev, dx, dy))
-    } else {
-      const zoom = cameraRef.current.zoom || 1
-      const rawCx = drag.startCardX + (e.clientX - drag.startPointerX) / zoom
-      const rawCy = drag.startCardY + (e.clientY - drag.startPointerY) / zoom
-      if (e.altKey) {
-        setSnapOverlay({ guides: [], spacings: [] })
-        setCards((prev) =>
-          prev.map((c) =>
-            c.id === drag.cardId ? { ...c, x: rawCx, y: rawCy } : c,
-          ),
-        )
-      } else {
-        const snap = computeSnap(
-          {
-            id: drag.cardId,
-            cx: rawCx,
-            cy: rawCy,
-            width: drag.width,
-            height: drag.height,
-          },
-          drag.others,
-          zoom,
-        )
-        setSnapOverlay({ guides: snap.guides, spacings: snap.spacings })
-        setCards((prev) =>
-          prev.map((c) =>
-            c.id === drag.cardId ? { ...c, x: snap.cx, y: snap.cy } : c,
-          ),
-        )
+      return
+    }
+
+    if (!drag.hasMoved) {
+      const dist = Math.hypot(
+        e.clientX - drag.startPointerX,
+        e.clientY - drag.startPointerY,
+      )
+      if (dist < 3) return
+      drag.hasMoved = true
+      if (!el.hasPointerCapture(e.pointerId)) {
+        el.setPointerCapture(e.pointerId)
       }
+    }
+
+    const zoom = cameraRef.current.zoom || 1
+    const rawCx = drag.startCardX + (e.clientX - drag.startPointerX) / zoom
+    const rawCy = drag.startCardY + (e.clientY - drag.startPointerY) / zoom
+
+    // Check if dragging a definition card over a matching equation card
+    if (drag.draggedDef) {
+      const rect = el.getBoundingClientRect()
+      const worldPt = screenToWorld(
+        { x: e.clientX - rect.left, y: e.clientY - rect.top },
+        cameraRef.current,
+      )
+      const hitId = findDropTargetCardId(
+        worldPt,
+        drag.draggedDef,
+        drag.others,
+        cardsRef.current,
+      )
+      dropTargetRef.current = hitId
+      setDropTargetId(hitId)
+    }
+
+    // Holding Ctrl/Cmd during any drag disables snapping (Alt no longer affects snapping).
+    if (e.ctrlKey || e.metaKey) {
+      setSnapOverlay({ guides: [], spacings: [] })
+      setCards((prev) =>
+        prev.map((c) =>
+          c.id === drag.cardId ? { ...c, x: rawCx, y: rawCy } : c,
+        ),
+      )
+    } else {
+      const snap = computeSnap(
+        {
+          id: drag.cardId,
+          cx: rawCx,
+          cy: rawCy,
+          width: drag.width,
+          height: drag.height,
+        },
+        drag.others,
+        zoom,
+      )
+      setSnapOverlay({ guides: snap.guides, spacings: snap.spacings })
+      setCards((prev) =>
+        prev.map((c) =>
+          c.id === drag.cardId ? { ...c, x: snap.cx, y: snap.cy } : c,
+        ),
+      )
     }
   }
 
@@ -340,7 +530,37 @@ export function Sandbox() {
     }
     const drag = dragRef.current
     if (drag && drag.pointerId === e.pointerId) {
+      if (drag.kind === 'card' && drag.draggedDef && dropTargetRef.current) {
+        const targetId = dropTargetRef.current
+        const def = drag.draggedDef
+        const targetCard = cardsRef.current.find((c) => c.id === targetId)
+        if (targetCard && !targetCard.def) {
+          const nextLatex = convertSlashesToFractions(
+            substituteOneVariable(targetCard.latex, def),
+          )
+          if (nextLatex !== targetCard.latex) {
+            undoStackRef.current = pushUndo(undoStackRef.current, {
+              kind: 'substitute',
+              cardId: targetId,
+              prevLatex: targetCard.latex,
+            })
+          }
+          // Replace target card's occurrences and return definition card to its original spot.
+          setCards((prev) =>
+            prev.map((c) => {
+              if (c.id === targetId) return { ...c, latex: nextLatex }
+              if (c.id === drag.cardId) {
+                return { ...c, x: drag.startCardX, y: drag.startCardY }
+              }
+              return c
+            }),
+          )
+          setSelectedCardId(targetId)
+        }
+      }
       dragRef.current = null
+      dropTargetRef.current = null
+      setDropTargetId(null)
       setIsPanning(false)
       setActiveCardId(null)
       setSnapOverlay({ guides: [], spacings: [] })
@@ -361,14 +581,101 @@ export function Sandbox() {
       cameraRef.current,
       cardsRef.current.length,
     )
-    const formattedLatex = convertSlashesToFractions(latex)
+
+    const def = parseDefinition(latex)
+    if (def) {
+      const formattedBody = convertSlashesToFractions(def.body)
+      const storedDef: VarDefinition = { ...def, body: formattedBody }
+      setDefinitions((prev) => upsertDefinition(prev, storedDef))
+      const card: SandboxCard = {
+        id: makeNextId(),
+        latex: `${storedDef.name} := ${storedDef.body}`,
+        def: storedDef,
+        x: pos.x,
+        y: pos.y,
+      }
+      setCards((prev) => [...prev, card])
+      return
+    }
+
+    const substituted = substituteVariables(latex, defsRef.current)
+    const formattedLatex = convertSlashesToFractions(substituted)
     const card: SandboxCard = {
-      id: `sb-${nextIdRef.current++}`,
+      id: makeNextId(),
       latex: formattedLatex,
       x: pos.x,
       y: pos.y,
     }
     setCards((prev) => [...prev, card])
+  }, [])
+
+  const handleStartEdit = useCallback((card: SandboxCard) => {
+    setSelectedCardId(card.id)
+    setEditingCardId(card.id)
+    setActiveCardId(null)
+    setSnapOverlay({ guides: [], spacings: [] })
+  }, [])
+
+  const handleCancelEdit = useCallback(() => {
+    setEditingCardId(null)
+  }, [])
+
+  const handleCommitEdit = useCallback((card: SandboxCard, rawLatex: string) => {
+    setEditingCardId(null)
+    const trimmed = rawLatex.trim()
+    if (!trimmed) return
+
+    const originalRaw = card.def
+      ? `\\mathrm{let}\\,${card.def.name} = ${card.def.body}`
+      : card.latex
+    if (trimmed === originalRaw) return
+
+    const def = parseDefinition(trimmed)
+    if (def) {
+      const formattedBody = convertSlashesToFractions(def.body)
+      const storedDef: VarDefinition = { ...def, body: formattedBody }
+      const nextLatex = `${storedDef.name} := ${storedDef.body}`
+      if (
+        card.def &&
+        card.def.key === storedDef.key &&
+        card.def.body === storedDef.body
+      ) {
+        return
+      }
+      undoStackRef.current = pushUndo(undoStackRef.current, {
+        kind: 'edit',
+        cardId: card.id,
+        prevLatex: card.latex,
+        prevDef: card.def ? { ...card.def } : undefined,
+      })
+      setDefinitions((prev) => upsertDefinition(prev, storedDef))
+      setCards((prev) =>
+        prev.map((c) =>
+          c.id === card.id ? { ...c, latex: nextLatex, def: storedDef } : c,
+        ),
+      )
+      return
+    }
+
+    const substituted = substituteVariables(trimmed, defsRef.current)
+    const formattedLatex = convertSlashesToFractions(substituted)
+    if (!card.def && formattedLatex === card.latex) return
+
+    undoStackRef.current = pushUndo(undoStackRef.current, {
+      kind: 'edit',
+      cardId: card.id,
+      prevLatex: card.latex,
+      prevDef: card.def ? { ...card.def } : undefined,
+    })
+    setCards((prev) =>
+      prev.map((c) =>
+        c.id === card.id ? { ...c, latex: formattedLatex, def: undefined } : c,
+      ),
+    )
+  }, [])
+
+  const handleInsertDefName = useCallback((name: string) => {
+    inputRef.current?.insertAtCursor(name)
   }, [])
 
   const grid = dotGridMetrics(camera)
@@ -409,8 +716,13 @@ export function Sandbox() {
             card={card}
             isSelected={selectedCardId === card.id}
             isDragging={activeCardId === card.id}
+            isDropTarget={dropTargetId === card.id}
+            isEditing={editingCardId === card.id}
             panMode={spacePressed || isPanning}
             onPointerDown={handleCardPointerDown}
+            onDoubleClick={handleStartEdit}
+            onCommitEdit={handleCommitEdit}
+            onCancelEdit={handleCancelEdit}
           />
         ))}
       </div>
@@ -476,7 +788,12 @@ export function Sandbox() {
         </svg>
       )}
 
-      <SandboxInput onAdd={handleAddCard} />
+      <DefinitionsDrawer
+        definitions={definitions}
+        onInsertName={handleInsertDefName}
+      />
+
+      <SandboxInput ref={inputRef} onAdd={handleAddCard} />
     </div>
   )
 }

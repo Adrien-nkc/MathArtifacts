@@ -15,7 +15,22 @@ import {
   type Camera,
 } from './canvasMath.ts'
 import { convertSlashesToFractions } from './formatLatex.ts'
+import {
+  applyUndo,
+  duplicateCard,
+  pasteCard,
+  pushUndo,
+  upsertDefinition,
+  type UndoEntry,
+} from './cardOps.ts'
 import { computeSnap, type CardRect } from './snapMath.ts'
+import {
+  parseDefinition,
+  substituteOneVariable,
+  substituteVariables,
+  type VarDefinition,
+} from './variables.ts'
+import type { SandboxCard } from './sessionState.ts'
 
 function assertEqual<T>(actual: T, expected: T, msg = '') {
   if (actual !== expected) {
@@ -234,6 +249,190 @@ runTest('13. computeSnap snaps to equal horizontal spacing between cards', () =>
   assertEqual(res.snappedX, true, 'should snap to equal gap')
   assertClose(res.cx, 330, 'left edge at 280 for gap 40')
   assertEqual(res.spacings.length, 2, 'shows both equal-spacing indicators')
+})
+
+runTest('14. parseDefinition parses let definitions and rejects reserved/non-def inputs', () => {
+  const d1 = parseDefinition('let f = x^2')
+  assertOk(d1 !== null, 'should parse let f = x^2')
+  if (d1) {
+    assertEqual(d1.name, 'f')
+    assertEqual(d1.body, 'x^2')
+  }
+
+  const d2 = parseDefinition("let g' = 2x + 1")
+  assertOk(d2 !== null, "should parse let g' = 2x + 1")
+  if (d2) {
+    assertEqual(d2.key, "g'")
+    assertEqual(d2.body, '2x + 1')
+  }
+
+  const d3 = parseDefinition('let f^{\\prime} = 3x')
+  assertOk(d3 !== null, 'should normalize \\prime')
+  if (d3) assertEqual(d3.key, "f'")
+
+  const d4 = parseDefinition('let f_1 = x - 3')
+  assertOk(d4 !== null, 'should parse subscript f_1')
+  if (d4) assertEqual(d4.key, 'f_{1}')
+
+  const d5 = parseDefinition('\\text{let } h = x + 4')
+  assertOk(d5 !== null, 'should parse MathLive \\text{let }')
+  if (d5) {
+    assertEqual(d5.name, 'h')
+    assertEqual(d5.body, 'x + 4')
+  }
+
+  // Upright "let" shortcut output from Sandbox MathLive input
+  const d6 = parseDefinition('\\mathrm{let}\\,f=x^2')
+  assertOk(d6 !== null, 'should parse upright \\mathrm{let}\\,f=x^2')
+  if (d6) {
+    assertEqual(d6.name, 'f')
+    assertEqual(d6.body, 'x^2')
+  }
+  const d7 = parseDefinition("\\mathrm{let}\\,g'=2x+1")
+  assertOk(d7 !== null, "should parse upright \\mathrm{let}\\,g'=2x+1")
+  if (d7) {
+    assertEqual(d7.name, "g'")
+    assertEqual(d7.body, '2x+1')
+  }
+
+  // No-space bare "let" at the start of the input
+  const d8 = parseDefinition('letf=x^2')
+  assertOk(d8 !== null, 'should parse letf=x^2')
+  if (d8) {
+    assertEqual(d8.name, 'f')
+    assertEqual(d8.body, 'x^2')
+  }
+  const d9 = parseDefinition("letg'=2x")
+  assertOk(d9 !== null, "should parse letg'=2x")
+  if (d9) {
+    assertEqual(d9.name, "g'")
+    assertEqual(d9.body, '2x')
+  }
+  const d10 = parseDefinition('letf_1=x+1')
+  assertOk(d10 !== null, 'should parse letf_1=x+1')
+  if (d10) {
+    assertEqual(d10.name, 'f_{1}')
+    assertEqual(d10.body, 'x+1')
+  }
+
+  // Reject reserved names, multi-letter words, mid-input "let", and normal equations
+  for (const raw of [
+    'f = x^2',
+    'y=2x+1',
+    'e=3',
+    'y = let f = 1',
+    'let x = 3',
+    'letx=3',
+    'let sin = 1',
+    'let cos = 2',
+    'let int = 3',
+    'let foo = 4',
+    'letfoo=4',
+    'let f =',
+    '2x + 3 = 7',
+  ]) {
+    assertEqual(parseDefinition(raw), null, `expected "${raw}" not to parse as definition`)
+  }
+})
+
+runTest('15. substituteVariables wraps sums in brackets and skips commands/words/x', () => {
+  const defs: VarDefinition[] = [
+    { key: 'f', name: 'f', body: 'x+1' },
+    { key: "f'", name: "f'", body: '2x' },
+    { key: 'f_{1}', name: 'f_{1}', body: 'x^2' },
+  ]
+
+  assertEqual(substituteVariables('2f', defs), '2(x+1)', '2f wraps sum body')
+  assertEqual(substituteVariables('y = f', defs), 'y = x+1', 'standalone f does not force brackets')
+  assertEqual(substituteVariables("f' + f", defs), '2x + x+1', "f' matches before f")
+  assertEqual(substituteVariables('f_1 + f_{1}', defs), 'x^2 + x^2', 'subscript forms normalize')
+  assertEqual(substituteVariables('2f_1', defs), '2x^2', 'single-term body needs no brackets')
+
+  // Must NOT treat sin, cos, int, x, or letters inside words/\text as variable names
+  assertEqual(
+    substituteVariables('\\sin(x) + \\cos(x) + \\int f\\,dx', defs),
+    '\\sin(x) + \\cos(x) + \\int (x+1)\\,dx',
+  )
+  assertEqual(substituteVariables('foo + fast + f', defs), 'foo + fast + x+1')
+  assertEqual(substituteVariables('\\text{find f} + f', defs), '\\text{find f} + x+1')
+  assertEqual(
+    substituteVariables('x + 1', [{ key: 'x', name: 'x', body: '99' }]),
+    'x + 1',
+    'x is never substituted',
+  )
+
+  // Single-variable substitution for dragging a def card onto an equation card
+  const single = substituteOneVariable('f + 2f = g', defs[0])
+  assertEqual(single, 'x+1 + 2(x+1) = g')
+})
+
+runTest('16. upsertDefinition replaces future definition without touching existing cards', () => {
+  const card: SandboxCard = { id: 'c1', latex: '2(x+1)', x: 0, y: 0 }
+  const defs1 = upsertDefinition([], { key: 'f', name: 'f', body: 'x+1' })
+  const defs2 = upsertDefinition(defs1, { key: 'f', name: 'f', body: 'x^2' })
+  assertEqual(defs2.length, 1, 'same key replaces instead of duplicating')
+  assertEqual(defs2[0].body, 'x^2')
+  assertEqual(card.latex, '2(x+1)', 'existing card unchanged')
+  assertEqual(substituteVariables('2f', defs2), '2x^2', 'future use gets new body')
+})
+
+runTest('17. duplicateCard, pasteCard, and applyUndo handle duplicate, substitute, and delete', () => {
+  const orig: SandboxCard = { id: 'c1', latex: 'y = x+1', x: 100, y: 200 }
+  const dup = duplicateCard(orig, 'c2')
+  assertEqual(dup.id, 'c2')
+  assertEqual(dup.latex, orig.latex)
+  assertEqual(dup.x, 128)
+  assertEqual(dup.y, 228)
+
+  const p1 = pasteCard(orig, 'c3', 1)
+  const p2 = pasteCard(orig, 'c4', 2)
+  assertEqual(p1.x, 128)
+  assertEqual(p2.x, 156, 'second paste offsets further')
+
+  let stack: UndoEntry[] = []
+  let cards: SandboxCard[] = [orig, dup]
+  stack = pushUndo(stack, { kind: 'duplicate', cardId: dup.id })
+  const u1 = applyUndo(cards, stack)
+  assertEqual(u1.changed, true)
+  assertEqual(u1.cards.length, 1, 'undo duplicate removes copy')
+  assertEqual(u1.cards[0].id, 'c1')
+
+  // Undo substitution restores previous latex
+  const subbed: SandboxCard = { ...orig, latex: 'y = x^2' }
+  stack = pushUndo(u1.stack, { kind: 'substitute', cardId: 'c1', prevLatex: 'y = f' })
+  const u2 = applyUndo([subbed], stack)
+  assertEqual(u2.changed, true)
+  assertEqual(u2.cards[0].latex, 'y = f')
+  assertEqual(u2.selectId, 'c1')
+
+  // Undo delete restores card
+  stack = pushUndo(u2.stack, { kind: 'delete', card: orig })
+  const u3 = applyUndo([], stack)
+  assertEqual(u3.changed, true)
+  assertEqual(u3.cards.length, 1)
+  assertEqual(u3.cards[0].id, 'c1')
+  assertEqual(u3.selectId, 'c1')
+
+  // Undo edit restores previous latex and def (both normal and definition cards)
+  const editedDefCard: SandboxCard = {
+    id: 'c-def',
+    latex: 'f := x^3',
+    def: { key: 'f', name: 'f', body: 'x^3' },
+    x: 0,
+    y: 0,
+  }
+  const prevDef = { key: 'f', name: 'f', body: 'x^2' }
+  stack = pushUndo(u3.stack, {
+    kind: 'edit',
+    cardId: 'c-def',
+    prevLatex: 'f := x^2',
+    prevDef,
+  })
+  const u4 = applyUndo([editedDefCard], stack)
+  assertEqual(u4.changed, true)
+  assertEqual(u4.cards[0].latex, 'f := x^2')
+  assertEqual(u4.cards[0].def?.body, 'x^2')
+  assertEqual(u4.selectId, 'c-def')
 })
 
 console.log(`\nSandbox Summary: ${passed} passed, ${failed} failed`)

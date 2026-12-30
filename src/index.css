@@ -273,7 +273,8 @@ math-field::part(container) {
   min-height: 0;
 }
 
-math-field::part(virtual-keyboard-toggle) {
+math-field::part(virtual-keyboard-toggle),
+math-field::part(menu-toggle) {
   display: none;
 }
 
